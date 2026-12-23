@@ -23,7 +23,7 @@ Copy `.env.example` to `.env` (`.env` is gitignored — never commit real secret
 |---|---|---|
 | `PORT` | `3000` | HTTP/WebSocket listen port |
 | `DB_FILE` | `data/live.sqlite` | SQLite file path (WAL mode). Use `:memory:` for ephemeral runs/tests |
-| `BALL_INTERVAL_MS` | `2500` | Simulator delivery interval in ms |
+| `BALL_INTERVAL_MS` | `3000` | Simulator delivery interval in ms |
 | `ADMIN_EMAIL` | _(empty)_ | Optional bootstrap admin email |
 | `ADMIN_PASSWORD` | _(empty)_ | Optional bootstrap admin password (minimum 8 characters) |
 | `ADMIN_NAME` | `Match Administrator` | Display name for the bootstrapped admin |
@@ -38,7 +38,7 @@ docker build -t krikbuzz-live .
 docker run --rm -p 3000:3000 -v krikbuzz-data:/app/data --env-file .env krikbuzz-live
 ```
 
-SQLite is stored at `data/live.sqlite` (configurable via `DB_FILE`), using WAL. The simulator inserts a delivery every **2.5 seconds**, even with no connected fans, and loops through T20 innings forever. To stop it, stop the server.
+SQLite is stored at `data/live.sqlite` (configurable via `DB_FILE`), using WAL. The simulator inserts a delivery every **3 seconds**, even with no connected fans, and loops through T20 innings forever. To stop it, stop the server.
 
 ## Test logins
 
@@ -57,7 +57,7 @@ Signing in issues a random bearer session token whose SHA-256 digest (never the 
 The app includes a configurable OpenAI-compatible provider adapter (e.g., Groq or OpenRouter). Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` on the server (never in client JS or git).
 
 - **Commentary:** Each ball is stored and broadcast immediately with deterministic commentary. When a key is set, the LLM asynchronously picks between two grounded commentary formulations using only delivery facts; it cannot invent stats. If wording changes, a `commentary` event is broadcast.
-- **Match Q&A:** Known questions resolve directly to computed facts. With a key, the LLM can classify a paraphrase into a fixed allowlist of intents, and the server computes and renders the answer. Unknown intents are refused.
+- **Match Q&A:** Strictly read-only — captures a single committed database snapshot before any async LLM call and never triggers deliveries or mutates match state. Known factual/numerical questions and mutation/prediction requests resolve deterministically on the backend. For open-ended questions with a key, the LLM receives the structured match snapshot and strict grounding system instruction; any reply containing numbers not present in the snapshot is rejected with `'The available match data is insufficient to answer this question.'`
 - **Chat moderation:** Messages pass a local abuse gate first, then LLM moderation when configured. Moderation provider errors fail closed with HTTP `503`.
 - **Fallback:** Without `LLM_API_KEY`, the app runs in deterministic grounded mode (**not an LLM**).
 
@@ -65,7 +65,7 @@ The app includes a configurable OpenAI-compatible provider adapter (e.g., Groq o
 
 | Feature | Status | Notes |
 |---|---|---|
-| Sequenced T20 ball simulator (2.5s cadence, infinite innings loop) | Done | Node server runs nonstop; edge adapter advances on traffic |
+| Sequenced T20 ball simulator (3s cadence, infinite innings loop) | Done | Node server runs nonstop; edge adapter advances only on match feed GETs / WS pump |
 | Live scoreboard, recent deliveries, batting & bowling scorecard | Done | Legal balls vs extras handled accurately |
 | Realtime WebSocket hub with ordered replay & gap recovery | Done | Drops slow clients at 1 MB buffer so they reconnect & replay |
 | Auth (signup/login, salted PBKDF2, SHA-256 session tokens, role enforcement) | Done | Signup always assigns `fan`; `simulate` requires `admin` |
@@ -121,12 +121,13 @@ Produces `dist/server/index.js` for the Sites Cloudflare Worker and D1 migration
 
 `npm test` runs unit tests and a standalone contract suite covering signup/login, roles, legal balls, over scoring, prediction uniqueness/locking, abuse/rolling rate limit, grounded Q&A, 50 simultaneous real WebSocket connections, periodic simulation, and ordered reconnect replay.
 
-Last local run (`Node v24.12.0`): **11/11 passed**, 50-client max delivery latency: **2 ms** (loopback benchmark, not an Internet or hosted-edge benchmark).
+Last local run (`Node v24.12.0`): **20/20 passed**, 50-client max delivery latency: **1 ms** (loopback benchmark, not an Internet or hosted-edge benchmark).
 
 ## AI usage log
 
 | Date | Tool / Assistant | Scope | Verification |
 |---|---|---|---|
 | 2026-12-22 | Antigravity (AI coding assistant) | Audited repo for secrets and contract compliance, wrote [ARCHITECTURE.md](ARCHITECTURE.md), updated [README.md](README.md) and [.env.example](.env.example), initialized Git history | Ran `npm test` (11/11 passing) and verified no secrets via pattern scan |
+| 2026-12-23 | Antigravity (AI coding assistant) | Fixed real-time sync & strictly read-only `/ask` flow (`worker/entry.mjs`, `service.mjs`, `core.mjs`, `server.mjs`, `public/app.js`), set 3s simulator interval, added regression tests | Ran `npm test` (20/20 passing) and rebuilt edge bundle |
 
 _If additional AI tools were used during earlier development days before Git initialization, record them above with accurate dates and scope._

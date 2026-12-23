@@ -14,7 +14,7 @@ flowchart TB
     Edge["Cloudflare Worker Adapter\n(worker/entry.mjs — optional edge build)"]
     Svc["Core Service (service.mjs)\nauth, predictions, chat, Q&A, tick queue"]
     Core["Domain Engine (core.mjs)\nnextBall, bucket, points, groundedAnswer, factIntent"]
-    Sim["Ball Simulator Timer\n(2.5s interval in Node server)"]
+    Sim["Ball Simulator Timer\n(3s interval in Node server)"]
   end
 
   subgraph Data["Persistence Layer"]
@@ -45,8 +45,8 @@ flowchart TB
 |---|---|---|
 | Database | SQLite WAL (`node:sqlite`, `data/live.sqlite` or `:memory:`) | Cloudflare D1 binding (`env.DB`) |
 | Realtime fanout | In-process WebSocket hub pushing immediately after SQL insert | WebSocket polling D1 every 400 ms (`pump()`) |
-| Ball simulation | Nonstop `setInterval` (default `2500 ms`) even with zero clients | Clock-driven (`advanceClock()`) on incoming HTTP/WS traffic |
-| Best suited for | Always-on evaluation, strict 2.5s cadence, low-latency push | Serverless preview hosting |
+| Ball simulation | Nonstop `setInterval` (default `3000 ms`) even with zero clients | Clock-driven (`advanceClock()`) on WS pump and match feed GETs only (never on `/ask`) |
+| Best suited for | Always-on evaluation, strict 3s cadence, low-latency push | Serverless preview hosting |
 
 ## 2. WebSocket Replay & Live Broadcast Flow
 
