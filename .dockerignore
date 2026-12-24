@@ -1,5 +1,13 @@
 .git
 .env
+.env.*
+.dev.vars
+.dev.vars.*
 dist
 data
 node_modules
+.wrangler
+*.log
+*.pem
+*.key
+.DS_Store

@@ -121,7 +121,7 @@ Produces `dist/server/index.js` for the Sites Cloudflare Worker and D1 migration
 
 `npm test` runs unit tests and a standalone contract suite covering signup/login, roles, legal balls, over scoring, prediction uniqueness/locking, abuse/rolling rate limit, grounded Q&A, 50 simultaneous real WebSocket connections, periodic simulation, and ordered reconnect replay.
 
-Last local run (`Node v24.12.0`): **20/20 passed**, 50-client max delivery latency: **1 ms** (loopback benchmark, not an Internet or hosted-edge benchmark).
+Last local run (`Node v24.12.0`): **22/22 passed**, 50-client max delivery latency: **1 ms** (loopback benchmark, not an Internet or hosted-edge benchmark).
 
 ## AI usage log
 
@@ -129,5 +129,6 @@ Last local run (`Node v24.12.0`): **20/20 passed**, 50-client max delivery laten
 |---|---|---|---|
 | 2026-12-22 | Antigravity (AI coding assistant) | Audited repo for secrets and contract compliance, wrote [ARCHITECTURE.md](ARCHITECTURE.md), updated [README.md](README.md) and [.env.example](.env.example), initialized Git history | Ran `npm test` (11/11 passing) and verified no secrets via pattern scan |
 | 2026-12-23 | Antigravity (AI coding assistant) | Fixed real-time sync & strictly read-only `/ask` flow (`worker/entry.mjs`, `service.mjs`, `core.mjs`, `server.mjs`, `public/app.js`), set 3s simulator interval, added regression tests | Ran `npm test` (20/20 passing) and rebuilt edge bundle |
+| 2026-12-24 | Antigravity (AI coding assistant) | Upgraded Krikbuzz AI to 3-category Q&A (live match, general cricket knowledge, match analysis), enriched match snapshot (over summaries, partnership, boundaries, strike rates), added Markdown/loading/retry/copy/clear UI, hardened `.gitignore`/`.dockerignore`/`.dev.vars.example`, moved local API key out of `.env.example` into gitignored `.env` | Ran `npm test` (22/22 passing), rebuilt `dist/server/index.js`, verified zero secrets across tracked files and bundle |
 
 _If additional AI tools were used during earlier development days before Git initialization, record them above with accurate dates and scope._

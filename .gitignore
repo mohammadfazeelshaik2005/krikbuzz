@@ -1,5 +1,26 @@
-dist/
-data/
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
+
+# Cloudflare local secrets
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# Dependencies
 node_modules/
+
+# Build output
+dist/
+
+# Local runtime data
+data/
+*.log
+.DS_Store
+.wrangler/
 *.zip
+
+# Private keys
+*.pem
+*.key
