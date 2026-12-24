@@ -8,7 +8,7 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import net from 'node:net';
 import http from 'node:http';
-import {createService} from '../service.mjs';
+import {createService,normalizeChatCompletionsUrl,extractProviderError,classifyProviderHttpError} from '../service.mjs';
 import {INSUFFICIENT_DATA,nextBall} from '../core.mjs';
 
 const schema=readFileSync(new URL('../drizzle/0000_init.sql',import.meta.url),'utf8');
@@ -120,6 +120,25 @@ test('general knowledge, match analysis, unrelated redirect, and secret/mutation
  assert.equal(after.seq,before.seq);
  assert.equal(after.score.runs,before.score.runs);
  db.sqlite.close();
+});
+
+test('URL normalization, Gemini array error parsing, and HTTP 400/401/403/404/429/500 messages',()=>{
+ assert.equal(normalizeChatCompletionsUrl('https://generativelanguage.googleapis.com/v1beta/openai/'),'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://generativelanguage.googleapis.com'),'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://generativelanguage.googleapis.com/v1beta'),'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://generativelanguage.googleapis.com/v1beta/openai/v1/chat/completions/chat/completions'),'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://api.groq.com/openai/v1/v1/'),'https://api.groq.com/openai/v1/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://api.groq.com'),'https://api.groq.com/openai/v1/chat/completions');
+ assert.equal(normalizeChatCompletionsUrl('https://api.groq.com/openai'),'https://api.groq.com/openai/v1/chat/completions');
+ assert.equal(extractProviderError([{error:{code:404,message:'Model gemini-2.5-flash unavailable'}}]),'Model gemini-2.5-flash unavailable');
+ const fakeKey='AQ.'+'FAKE_TEST_KEY_012345';
+ assert.equal(extractProviderError({error:{message:'Invalid key '+fakeKey}}),'Invalid key [redacted]');
+ assert.match(classifyProviderHttpError(400,'bad param','https://x/chat/completions').message,/HTTP 400/);
+ assert.match(classifyProviderHttpError(401,'bad key','https://x/chat/completions').message,/HTTP 401/);
+ assert.match(classifyProviderHttpError(403,'denied','https://x/chat/completions').message,/HTTP 403/);
+ assert.match(classifyProviderHttpError(404,'no model','https://x/chat/completions').message,/HTTP 404.*no model/);
+ assert.match(classifyProviderHttpError(429,'quota','https://x/chat/completions').message,/HTTP 429/);
+ assert.match(classifyProviderHttpError(500,'boom','https://x/chat/completions').message,/HTTP 500/);
 });
 
 test('AI provider auth/quota errors return clear fallback or meaningful error, never generic insufficient data',async()=>{
