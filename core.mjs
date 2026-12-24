@@ -44,8 +44,11 @@ export function commentaryOptions(b){
  six:[a+' hits SIX!','Maximum! Six runs for '+a+'.']
  })[b.kind]
 }
-export function topScorer(s){const list=Object.values(s.batters).sort((a,b)=>b.runs-a.runs||a.balls-b.balls);return list.length?{text:list[0].name+' — '+list[0].runs+' runs off '+list[0].balls+' balls.',player:list[0]}:{text:'No batting data yet.',player:null}}
-export function topBowler(s){const list=Object.values(s.bowlers).sort((a,b)=>b.wickets-a.wickets||a.runs-b.runs);return list.length?{text:list[0].name+' has '+list[0].wickets+' wickets for '+list[0].runs+' runs in this innings.',player:list[0]}:{text:'No bowling data yet.',player:null}}
+const plural=(n,one,many=one+'s')=>n+' '+(n===1?one:many);
+export function topScorer(s){const list=Object.values(s.batters).sort((a,b)=>b.runs-a.runs||a.balls-b.balls);return list.length?{text:list[0].name+' — '+plural(list[0].runs,'run')+' off '+plural(list[0].balls,'ball')+'.',player:list[0]}:{text:'No batting data yet.',player:null}}
+export function topBatters(s,limit=3){const list=Object.values(s.batters).sort((a,b)=>b.runs-a.runs||a.balls-b.balls).slice(0,limit);return list.length?list.map((p,i)=>(i+1)+'. '+p.name+' — '+plural(p.runs,'run')+' off '+plural(p.balls,'ball')+(p.out?' (out)':' *')).join(', ')+'.':'No batting data yet.'}
+export function topBowler(s){const list=Object.values(s.bowlers).sort((a,b)=>b.wickets-a.wickets||a.runs-b.runs);return list.length?{text:list[0].name+' has '+plural(list[0].wickets,'wicket')+' for '+plural(list[0].runs,'run')+' in this innings.',player:list[0]}:{text:'No bowling data yet.',player:null}}
+export function topBowlers(s,limit=3){const list=Object.values(s.bowlers).sort((a,b)=>b.wickets-a.wickets||a.runs-b.runs).slice(0,limit);return list.length?list.map((bw,i)=>(i+1)+'. '+bw.name+' — '+plural(bw.wickets,'wicket')+' for '+plural(bw.runs,'run')+' ('+Math.floor(bw.balls/6)+'.'+bw.balls%6+' ov)').join(', ')+'.':'No bowling data yet.'}
 export function nextPrediction(ball){if(!ball)return {innings:1,over:1};const s=ball.score;if(s.ended)return {innings:s.innings+1,over:1};return {innings:s.innings,over:ball.over+1>20?1:ball.over+1,...(ball.over===20?{innings:s.innings+1}:{})}}
 export function currentPrediction(ball){if(!ball)return {innings:1,over:1};if(ball.score.ended)return {innings:ball.innings+1,over:1};return ball.overComplete?{innings:ball.innings,over:ball.over+1}:nextPrediction(ball)}
 export function isMutationRequest(q){
@@ -128,7 +131,7 @@ export function findPlayerFact(q,b){
   const parts=p.name.toLowerCase().split(/\s+/);
   if(lower.includes(p.name.toLowerCase())||parts.some(part=>part.length>=4&&new RegExp('\\b'+part+'\\b').test(lower))){
    const sr=p.balls?(p.runs*100/p.balls).toFixed(1):'0.0';
-   return `${p.name} has ${p.runs} runs off ${p.balls} balls (${p.fours} fours, ${p.sixes} sixes, SR ${sr}, ${p.out?'out':'not out'}) in this innings.`;
+   return `${p.name} has ${plural(p.runs,'run')} off ${plural(p.balls,'ball')} (${plural(p.fours,'four')}, ${plural(p.sixes,'six','sixes')}, SR ${sr}, ${p.out?'out':'not out'}) in this innings.`;
   }
  }
  for(const bw of Object.values(s.bowlers)){
@@ -136,22 +139,54 @@ export function findPlayerFact(q,b){
   if(lower.includes(bw.name.toLowerCase())||parts.some(part=>part.length>=4&&new RegExp('\\b'+part+'\\b').test(lower))){
    const ov=Math.floor(bw.balls/6)+'.'+bw.balls%6;
    const econ=bw.balls?(bw.runs*6/bw.balls).toFixed(2):'0.00';
-   return `${bw.name} has bowled ${ov} overs, conceding ${bw.runs} runs for ${bw.wickets} wickets (economy ${econ}) in this innings.`;
+   return `${bw.name} has bowled ${ov} overs, conceding ${plural(bw.runs,'run')} for ${plural(bw.wickets,'wicket')} (economy ${econ}) in this innings.`;
   }
  }
  return null;
 }
+function editDistance(a,b){
+ const m=a.length,n=b.length;
+ if(Math.abs(m-n)>2)return 3;
+ const d=Array.from({length:m+1},(_,i)=>Array.from({length:n+1},(_,j)=>(i===0?j:j===0?i:0)));
+ for(let i=1;i<=m;i++){
+  for(let j=1;j<=n;j++){
+   const cost=a[i-1]===b[j-1]?0:1;
+   d[i][j]=Math.min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+cost);
+   if(i>1&&j>1&&a[i-1]===b[j-2]&&a[i-2]===b[j-1])d[i][j]=Math.min(d[i][j],d[i-2][j-2]+1);
+  }
+ }
+ return d[m][n];
+}
+function hasToken(tokens,targets){
+ return tokens.some(tok=>targets.some(t=>tok===t||(t.length>=5&&tok.length>=5&&editDistance(tok,t)<=1)||(t.length>=7&&tok.length>=6&&editDistance(tok,t)<=2)));
+}
+const isPluralBat=tok=>/(?:men|ers)$/.test(tok)&&hasToken([tok],['batsmen','batters','battsmen','scorers']);
+const isSingularBat=tok=>/(?:man|er)$/.test(tok)&&hasToken([tok],['batsman','batter','battsman','scorer']);
+const isPluralBowl=tok=>tok.endsWith('s')&&hasToken([tok],['bowlers','bwlrs']);
+const isSingularBowl=tok=>!tok.endsWith('s')&&hasToken([tok],['bowler','bwlr']);
 export function factIntent(q){
- q=String(q??'').toLowerCase();
+ q=String(q??'').toLowerCase().trim();
  if(isMutationRequest(q))return'readonly';
- if(/top.*(scorer|batter|batsman)|most runs|highest scor/.test(q))return'top';
- if(/top.*bowler|most wickets|best bowler/.test(q))return'bowler';
- if(/run rate|runrate|\brrr?\b|required rate/.test(q))return'rate';
- if(/target|needed|need.*run|chase/.test(q))return'target';
- if(/last ball|latest delivery|what happened/.test(q))return'last';
- if(/extras|wide|no.ball/.test(q))return'extras';
- if(/wicket|dismiss/.test(q))return'wickets';
- if(/score|total|how many runs|overs|who.*batting/.test(q))return'score';
+ const tokens=q.split(/[^a-z0-9]+/).filter(Boolean);
+ const hasTop=hasToken(tokens,['top','best','leading','highest','most','leader','leaders']);
+ const hasBatPlural=tokens.some(isPluralBat);
+ const hasBatSingular=tokens.some(isSingularBat);
+ const hasBowlPlural=tokens.some(isPluralBowl);
+ const hasBowlSingular=tokens.some(isSingularBowl);
+ if((hasTop&&hasBatPlural)||/\b(batting leaders|top run.?getters|top \d+ (?:batters|batsmen|battsmen|scorers))\b/.test(q))return'top_list';
+ if((hasTop&&hasBatSingular)||/most runs|highest scor|leading run/.test(q))return'top';
+ if(hasTop&&hasBowlPlural)return'bowler_list';
+ if((hasTop&&hasBowlSingular)||/most wickets|leading wicket|best bowling/.test(q))return'bowler';
+ if(/run rate|runrate|\b(crr|rrr)\b|required rate|economy/.test(q)||hasToken(tokens,['runrate']))return'rate';
+ if(/target|needed|need.*run|chase/.test(q)||hasToken(tokens,['target']))return'target';
+ if(/last ball|latest delivery|recent ball|what happened/.test(q))return'last';
+ if(/extras|wide|wides|no.ball/.test(q)||hasToken(tokens,['extras']))return'extras';
+ if(/who is out|dismiss|wickets? lost|how many wickets/.test(q)||hasToken(tokens,['wicket','wickets']))return'wickets';
+ if(/playing xi|squad|lineup|teams playing|who is playing|who are playing/.test(q))return'squad';
+ if(/at the crease|on strike|current batter|currently batting|non.?striker|\bstriker\b/.test(q))return'crease';
+ if(/score|total|how many runs|overs|who.*batting|match status|current status/.test(q))return'score';
+ if(hasBatPlural&&tokens.length<=3)return'top_list';
+ if(hasBowlPlural&&tokens.length<=3)return'bowler_list';
  return null;
 }
 export function groundedAnswer(intent,b,question=''){
@@ -162,12 +197,25 @@ export function groundedAnswer(intent,b,question=''){
  if(!intent&&isPredictionQuestion(question))return `I cannot predict future outcomes or simulate deliveries. Current verified fact: ${s.team} is ${s.runs}/${s.wickets} after ${s.overs} overs (round ${s.round}, delivery #${b.seq}).`;
  switch(intent){
   case'top':return 'In the current innings, '+topScorer(s).text+' '+at;
+  case'top_list':return 'Top batters in the current innings: '+topBatters(s,3)+' '+at;
   case'bowler':return topBowler(s).text+' '+at;
+  case'bowler_list':return 'Top bowlers in the current innings: '+topBowlers(s,3)+' '+at;
   case'rate':return 'Current run rate: '+s.runRate.toFixed(2)+' runs per over.'+(s.target!==null&&120>s.legalBalls?' Required rate: '+(Math.max(0,s.target-s.runs)*6/(120-s.legalBalls)).toFixed(2)+'.':'')+' '+at;
-  case'target':return (s.target===null?'The chase target is not set in the first innings.':s.team+' needs '+Math.max(0,s.target-s.runs)+' runs from '+Math.max(0,120-s.legalBalls)+' legal balls to reach '+s.target+'.')+' '+at;
+  case'target':return (s.target===null?'The chase target is not set in the first innings.':s.team+' needs '+plural(Math.max(0,s.target-s.runs),'run')+' from '+plural(Math.max(0,120-s.legalBalls),'legal ball')+' to reach '+s.target+'.')+' '+at;
   case'last':return b.commentary+' '+at;
-  case'extras':return s.extras+' extras recorded this innings. '+at;
-  case'wickets':return s.team+' has lost '+s.wickets+' wickets. '+at;
+  case'extras':return plural(s.extras,'extra')+' recorded this innings. '+at;
+  case'wickets':return s.team+' has lost '+plural(s.wickets,'wicket')+'. '+at;
+  case'squad':{
+   const bat=TEAMS.find(t=>t.short===s.team),bowl=TEAMS.find(t=>t.short===s.opponent);
+   return `${bat?.name??s.team} vs ${bowl?.name??s.opponent}. ${bat?.name??s.team} XI: ${(bat?.players??[]).join(', ')}. ${bowl?.name??s.opponent} XI: ${(bowl?.players??[]).join(', ')}. ${at}`;
+  }
+  case'crease':{
+   const batTeam=TEAMS.find(t=>t.short===s.team);
+   const striker=batTeam?.players[s.striker],nonStriker=batTeam?.players[s.nonStriker];
+   const st=striker&&s.batters[striker]?`${striker} (${plural(s.batters[striker].runs,'run')} off ${plural(s.batters[striker].balls,'ball')})`:striker??'unknown';
+   const ns=nonStriker&&s.batters[nonStriker]?`${nonStriker} (${plural(s.batters[nonStriker].runs,'run')} off ${plural(s.batters[nonStriker].balls,'ball')})`:nonStriker??'unknown';
+   return `At the crease: ${st} (striker) and ${ns} (non-striker). ${at}`;
+  }
   case'score':return s.team+' is '+s.runs+'/'+s.wickets+' after '+s.overs+' overs (round '+s.round+'). '+at;
   default:{
    const player=findPlayerFact(question,b);
