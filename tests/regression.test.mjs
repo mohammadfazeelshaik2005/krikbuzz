@@ -155,15 +155,76 @@ test('AI provider auth/quota errors return clear fallback or meaningful error, n
  const svc=createService(db,{LLM_API_KEY:'bad-key',LLM_BASE_URL:mockUrl,LLM_MODEL:'mock'});
  try{
   await svc.tick(Date.now(),{kind:'four'});
-  // Match question falls back deterministically to live DB stats with provider warning
-  const m=await svc.askMatch('What is the current score?');
-  assert.equal(m.category,'match');
+  // Straightforward live match fact bypasses LLM completely (instant!)
+  const instant=await svc.askMatch('What is the current score?');
+  assert.equal(instant.category,'match');
+  assert.equal(instant.instant,true);
+  assert.match(instant.answer,/4\/0/);
+  assert.equal(instant.fallback,undefined);
+  // Analysis question hits provider and falls back deterministically with real auth warning
+  const m=await svc.askMatch('Who will win?');
+  assert.equal(m.category,'analysis');
   assert.equal(m.fallback,true);
-  assert.match(m.answer,/4\/0/);
-  assert.match(m.providerError,/authentication failed/i);
+  assert.match(m.providerError,/HTTP 401/i);
   assert.equal(m.providerError.includes('bad-key'),false);
   // Open-ended question with no deterministic fallback surfaces real auth error (not insufficient data)
-  await assert.rejects(()=>svc.askMatch('Tell me an obscure 1975 cricket trivia story'),err=>err.status===502&&/authentication failed/i.test(err.message));
+  await assert.rejects(()=>svc.askMatch('Tell me an obscure 1975 cricket trivia story'),err=>err.status===502&&/HTTP 401/i.test(err.message));
+ }finally{
+  db.sqlite.close();
+  server.close();
+ }
+});
+
+test('instant DB-backed ask latency (<300ms) and SSE streaming progressive deltas',async()=>{
+ const server=http.createServer((req,res)=>{
+  req.resume();
+  req.on('end',()=>{
+   res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'});
+   res.write('data: '+JSON.stringify({choices:[{delta:{content:'Great '}}]})+'\n\n');
+   setTimeout(()=>{
+    res.write('data: '+JSON.stringify({choices:[{delta:{content:'cricket '}}]})+'\n\n');
+   },30);
+   setTimeout(()=>{
+    res.write('data: '+JSON.stringify({choices:[{delta:{content:'contest!'}}]})+'\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+   },60);
+  });
+ });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const mockUrl='http://127.0.0.1:'+server.address().port;
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:mockUrl,LLM_MODEL:'mock'});
+ try{
+  await svc.initialize();
+  const t0=performance.now();
+  const results=await Promise.all([
+   svc.askMatch('What is the current score?'),
+   svc.askMatch('Top 5 batsmen'),
+   svc.askMatch('Who is the best bowler?'),
+   svc.askMatch('Current partnership'),
+   svc.askMatch('Current run rate')
+  ]);
+  const elapsed=performance.now()-t0;
+  console.log('5 concurrent instant DB-backed asks total ms:',elapsed.toFixed(2));
+  assert.ok(elapsed<300,`Expected <300ms, got ${elapsed.toFixed(1)}ms`);
+  for(const r of results){assert.equal(r.instant,true);assert.equal(r.category,'match')}
+  // Verify SSE streaming endpoint delivers progressive chunks
+  const req=new Request('http://localhost/api/matches/demo/ask/stream',{
+   method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({question:'Give me a quick tactical note on this match'})
+  });
+  const res=await svc.api(req);
+  assert.equal(res.status,200);
+  assert.match(res.headers.get('Content-Type')||'',/text\/event-stream/);
+  const txt=await res.text();
+  assert.match(txt,/event: meta/);
+  assert.match(txt,/event: delta/);
+  assert.match(txt,/Great /);
+  assert.match(txt,/cricket /);
+  assert.match(txt,/contest!/);
+  assert.match(txt,/event: done/);
  }finally{
   db.sqlite.close();
   server.close();
@@ -190,7 +251,7 @@ test('delayed LLM commentary updates only commentary and never emits a ball even
  const mockUrl='http://127.0.0.1:'+server.address().port;
  const db=makeDb();
  const events=[];
- const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:mockUrl,LLM_MODEL:'mock'},e=>events.push(e));
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:mockUrl,LLM_MODEL:'mock',COMMENTARY_BATCH_SIZE:'1'},e=>events.push(e));
  try{
   const ball=await svc.tick(Date.now(),{kind:'four'});
   assert.equal(events.filter(e=>e.type==='ball').length,1);
@@ -212,6 +273,131 @@ test('delayed LLM commentary updates only commentary and never emits a ball even
  }
 });
 
+test('batched commentary sends 5 deliveries in 1 LLM request and maps seq accurately',async()=>{
+ let calls=0;
+ const server=http.createServer((req,res)=>{
+  let body='';
+  req.on('data',c=>body+=c);
+  req.on('end',()=>{
+   calls++;
+   const parsed=JSON.parse(body);
+   const payload=JSON.parse(parsed.messages[1].content);
+   const out=payload.deliveries.map(d=>({seq:d.seq,commentary:`${d.batter} faces ${d.bowler} for ${d.runs} runs.`}));
+   res.writeHead(200,{'Content-Type':'application/json'});
+   res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(out)}}],usage:{prompt_tokens:120,completion_tokens:80,total_tokens:200}}));
+  });
+ });
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const mockUrl='http://127.0.0.1:'+server.address().port;
+ const db=makeDb();
+ const events=[];
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:mockUrl,LLM_MODEL:'mock',COMMENTARY_BATCH_SIZE:'5',COMMENTARY_BATCH_MAX_WAIT_MS:'30000'},e=>events.push(e));
+ try{
+  for(let i=0;i<5;i++)await svc.tick(Date.now()+i*3000,{kind:i===2?'four':'single'});
+  await sleep(100);
+  assert.equal(calls,1,'Expected 5 balls to produce exactly 1 batched LLM request');
+  const commentaryEvents=events.filter(e=>e.type==='commentary');
+  assert.equal(commentaryEvents.length,5);
+  assert.equal(commentaryEvents.every(e=>e.aiGenerated===true),true);
+  const metrics=svc.getAiMetrics();
+  assert.equal(metrics.commentary.batchesSent,1);
+  assert.equal(metrics.commentary.ballsAiCompleted,5);
+  assert.equal(metrics.tokens.total,200);
+ }finally{
+  db.sqlite.close();
+  server.close();
+ }
+});
+
+test('daily quota 429 opens circuit breaker, falls back to secondary provider, and skips 401 fallback',async()=>{
+ let primaryCalls=0,secondaryCalls=0;
+ const primary=http.createServer((req,res)=>{
+  req.resume();
+  req.on('end',()=>{
+   primaryCalls++;
+   res.writeHead(429,{'Content-Type':'application/json','Retry-After':'5'});
+   res.end(JSON.stringify([{error:{code:429,message:'You exceeded your current quota, please check your plan and billing details.'}}]));
+  });
+ });
+ const secondary=http.createServer((req,res)=>{
+  req.resume();
+  req.on('end',()=>{
+   secondaryCalls++;
+   res.writeHead(200,{'Content-Type':'application/json'});
+   res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({category:'general',answer:'Cricket uses two sets of three stumps.'})}}]}));
+  });
+ });
+ await new Promise(r=>primary.listen(0,'127.0.0.1',r));
+ await new Promise(r=>secondary.listen(0,'127.0.0.1',r));
+ const pUrl='http://127.0.0.1:'+primary.address().port;
+ const sUrl='http://127.0.0.1:'+secondary.address().port;
+ const db=makeDb();
+ const svc=createService(db,{
+  LLM_API_KEY:'primary-secret-key',LLM_BASE_URL:pUrl,LLM_MODEL:'mock-p',
+  FALLBACK_LLM_API_KEY:'secondary-secret-key',FALLBACK_LLM_BASE_URL:sUrl,FALLBACK_LLM_MODEL:'mock-s',
+  AI_MAX_RETRIES:'2',AI_QUOTA_COOLDOWN_MS:'60000'
+ });
+ try{
+  await svc.initialize();
+  const r1=await svc.askMatch('How many stumps are on a cricket pitch?');
+  assert.equal(r1.answer,'Cricket uses two sets of three stumps.');
+  assert.equal(primaryCalls,1,'Daily quota must NOT retry in a loop');
+  assert.equal(secondaryCalls,1);
+  // Second identical general question hits general cache — zero extra calls!
+  const r2=await svc.askMatch('How many stumps are on a cricket pitch?');
+  assert.equal(r2.cached,true);
+  assert.equal(primaryCalls,1);
+  assert.equal(secondaryCalls,1);
+  const statusRes=await svc.api(new Request('http://localhost/api/ai/status'));
+  const statusJson=await statusRes.json();
+  assert.equal(statusRes.status,200);
+  assert.equal(statusJson.dailyQuotaHits,1);
+  assert.equal(statusJson.fallbackProviderUses,1);
+  assert.equal(statusJson.cacheHits,1);
+  assert.equal(JSON.stringify(statusJson).includes('primary-secret-key'),false);
+  assert.equal(JSON.stringify(statusJson).includes('secondary-secret-key'),false);
+
+  // Confirm 401 auth error does NOT silently switch to secondary provider
+  let s401Calls=0;
+  const authFail=http.createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(401,{'Content-Type':'application/json'});res.end(JSON.stringify({error:{message:'bad key'}}))})});
+  const sec2=http.createServer((req,res)=>{req.resume();req.on('end',()=>{s401Calls++;res.writeHead(200);res.end('{}')})});
+  await new Promise(r=>authFail.listen(0,'127.0.0.1',r));
+  await new Promise(r=>sec2.listen(0,'127.0.0.1',r));
+  const svc401=createService(db,{
+   LLM_API_KEY:'bad-key',LLM_BASE_URL:'http://127.0.0.1:'+authFail.address().port,LLM_MODEL:'mock',
+   FALLBACK_LLM_API_KEY:'sec-key',FALLBACK_LLM_BASE_URL:'http://127.0.0.1:'+sec2.address().port,FALLBACK_LLM_MODEL:'mock'
+  });
+  await assert.rejects(()=>svc401.askMatch('Obscure trivia question here'),err=>err.status===502);
+  assert.equal(s401Calls,0,'Must NOT fall back on HTTP 401 auth error');
+  authFail.close();sec2.close();
+ }finally{
+  db.sqlite.close();primary.close();secondary.close();
+ }
+});
+
+test('chat moderation fails closed on HTTP 429 quota exhaustion',async()=>{
+ const quotaServer=http.createServer((req,res)=>{
+  req.resume();
+  req.on('end',()=>{
+   res.writeHead(429,{'Content-Type':'application/json'});
+   res.end(JSON.stringify({error:{message:'You exceeded your current quota'}}));
+  });
+ });
+ await new Promise(r=>quotaServer.listen(0,'127.0.0.1',r));
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:'http://127.0.0.1:'+quotaServer.address().port,LLM_MODEL:'mock'});
+ try{
+  await svc.initialize();
+  const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'mod@test.local',password:'password123',name:'Mod Tester'})}))).json();
+  const chatRes=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Great shot!'})}));
+  assert.equal(chatRes.status,429);
+  const rows=await svc.chats(0);
+  assert.equal(rows.length,0,'Unmoderated message must never be persisted');
+ }finally{
+  db.sqlite.close();quotaServer.close();
+ }
+});
+
 test('delayed LLM ask keeps original snapshot even when new ball lands mid-response',async()=>{
  let sawAskPrompt=false;
  const server=http.createServer((req,res)=>{
@@ -229,7 +415,8 @@ test('delayed LLM ask keeps original snapshot even when new ball lands mid-respo
     sawAskPrompt=parsed.messages[0].content.includes('Krikbuzz AI');
     setTimeout(()=>{
      res.writeHead(200,{'Content-Type':'application/json'});
-     res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({category:'match',answer:`Based on the snapshot, ${payload.snapshot.team} has ${payload.snapshot.runs} runs.`})}}]}));
+     const scoreStr=payload.snapshot.score||`${payload.snapshot.team} ${payload.snapshot.runs}`;
+     res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({category:'match',answer:`Based on the snapshot, ${scoreStr}.`})}}]}));
     },150);
    });
   }else{res.writeHead(404);res.end()}
@@ -251,7 +438,7 @@ test('delayed LLM ask keeps original snapshot even when new ball lands mid-respo
   assert.equal(b2.seq,2);
   assert.equal(ans.sourceSeq,1);
   assert.equal(ans.snapshot.runs,4);
-  assert.match(ans.answer,/4 runs/);
+  assert.match(ans.answer,/IND 4\/0/);
   const after=await svc.latest();
   assert.equal(after.seq,2);
   assert.equal(after.score.runs,10);
@@ -411,6 +598,18 @@ test('worker entry build never advances clock on /ask',async()=>{
  const data=await res.json();
  assert.equal(data.sourceSeq,1);
  assert.equal(data.snapshot.runs,4);
+ assert.equal(data.instant,true);
+ const streamReq=new Request('https://example.com/api/matches/demo/ask/stream',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({question:'What is the current score?'})
+ });
+ const streamRes=await worker.fetch(streamReq,{DB:d1Binding,LLM_API_KEY:''},{waitUntil:()=>{}});
+ assert.equal(streamRes.status,200);
+ assert.match(streamRes.headers.get('Content-Type')||'',/text\/event-stream/);
+ const streamTxt=await streamRes.text();
+ assert.match(streamTxt,/event: delta/);
+ assert.match(streamTxt,/4\/0/);
  const count=sqlite.prepare('SELECT COUNT(*) AS n FROM balls').get().n;
  assert.equal(count,1);
  sqlite.close();

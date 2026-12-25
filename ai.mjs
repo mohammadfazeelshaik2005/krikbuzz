@@ -1,0 +1,349 @@
+export function normalizeChatCompletionsUrl(rawBase){
+ let base=String(rawBase||'https://api.groq.com/openai/v1').trim().replace(/\/+$/,'');
+ base=base.replace(/(?:\/chat\/completions)+$/i,'');
+ base=base.replace(/\/v1(?:\/v1)+$/i,'/v1').replace(/\/openai(?:\/openai)+$/i,'/openai').replace(/\/v1beta(?:\/v1beta)+$/i,'/v1beta');
+ if(/^https:\/\/generativelanguage\.googleapis\.com$/i.test(base))base+='/v1beta/openai';
+ else if(/^https:\/\/generativelanguage\.googleapis\.com\/v1(?:beta)?$/i.test(base))base+='/openai';
+ else if(/^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/openai\/v1$/i.test(base))base='https://generativelanguage.googleapis.com/v1beta/openai';
+ else if(/^https:\/\/api\.groq\.com$/i.test(base))base+='/openai/v1';
+ else if(/^https:\/\/api\.groq\.com\/openai$/i.test(base))base+='/v1';
+ return base+'/chat/completions';
+}
+export function redactSecrets(text){
+ return String(text||'').replace(/(AQ\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,})/g,'[redacted]');
+}
+export function extractProviderError(errBody){
+ const entry=Array.isArray(errBody)?errBody[0]:errBody;
+ const raw=entry?.error?.message??entry?.message??'';
+ return redactSecrets(String(raw)).replace(/\s+/g,' ').trim().slice(0,220);
+}
+export function isDailyQuotaError(status,detail=''){
+ if(status!==429)return false;
+ return /exceeded your current quota|billing|per.?day|daily|free_tier.*quota|insufficient_quota/i.test(String(detail));
+}
+export function parseRetryAfterMs(headerVal){
+ if(!headerVal)return 0;
+ const s=String(headerVal).trim();
+ if(/^\d+(?:\.\d+)?$/.test(s))return Math.min(10000,Math.max(0,Math.round(Number(s)*1000)));
+ const ts=Date.parse(s);
+ if(Number.isFinite(ts))return Math.min(10000,Math.max(0,ts-Date.now()));
+ return 0;
+}
+export function classifyProviderHttpError(status,detail,url){
+ const suffix=detail?' '+detail:'';
+ switch(status){
+  case 400:return {errorType:'bad_request',status:400,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider rejected the request (HTTP 400).'+suffix};
+  case 401:return {errorType:'auth',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider authentication failed (HTTP 401). Check LLM_API_KEY and LLM_BASE_URL on the server.'+suffix};
+  case 403:return {errorType:'forbidden',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider denied access (HTTP 403). Check API key permissions and model access.'+suffix};
+  case 404:return {errorType:'not_found',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned HTTP 404 (endpoint or model not found for '+url+').'+suffix};
+  case 429:{
+   const daily=isDailyQuotaError(429,detail);
+   return {errorType:daily?'daily_quota':'quota',status:429,dailyQuota:daily,retryable:!daily,fallbackEligible:true,message:(daily?'AI provider daily quota or billing limit exceeded (HTTP 429).':'AI provider rate limit exceeded (HTTP 429). Please try again shortly.')+suffix};
+  }
+  default:return {errorType:'provider',status:status>=500?503:502,dailyQuota:false,retryable:status>=500,fallbackEligible:status>=500,message:'AI provider returned HTTP '+status+'.'+suffix};
+ }
+}
+const clampInt=(v,min,max,def)=>{const n=Number(v);return Number.isFinite(n)?Math.min(max,Math.max(min,Math.round(n))):def};
+const sleepMs=ms=>new Promise(r=>setTimeout(r,ms));
+
+export function createAiManager(env={}){
+ const maxRpm=clampInt(env.AI_MAX_RPM,1,600,12);
+ const maxConcurrency=clampInt(env.AI_MAX_CONCURRENCY,1,16,2);
+ const maxQueueSize=clampInt(env.AI_MAX_QUEUE_SIZE,1,100,16);
+ const circuitThreshold=clampInt(env.AI_CIRCUIT_THRESHOLD,1,20,3);
+ const circuitCooldownMs=clampInt(env.AI_CIRCUIT_COOLDOWN_MS,5000,600000,60000);
+ const quotaCooldownMs=clampInt(env.AI_QUOTA_COOLDOWN_MS,10000,3600000,300000);
+ const maxRetries=clampInt(env.AI_MAX_RETRIES,0,3,1);
+ const cacheTtlMs=clampInt(env.AI_CACHE_TTL_MS,5000,86400000,3600000);
+ const cacheMaxEntries=100;
+
+ const providers=[];
+ if(env.LLM_API_KEY){
+  providers.push({
+   name:'primary',
+   key:env.LLM_API_KEY,
+   url:normalizeChatCompletionsUrl(env.LLM_BASE_URL),
+   model:env.LLM_MODEL||'llama-3.3-70b-versatile',
+   failures:0,openUntil:0,quotaExhausted:false
+  });
+ }
+ if(env.FALLBACK_LLM_API_KEY&&env.FALLBACK_LLM_BASE_URL){
+  providers.push({
+   name:'secondary',
+   key:env.FALLBACK_LLM_API_KEY,
+   url:normalizeChatCompletionsUrl(env.FALLBACK_LLM_BASE_URL),
+   model:env.FALLBACK_LLM_MODEL||env.LLM_MODEL||'llama-3.3-70b-versatile',
+   failures:0,openUntil:0,quotaExhausted:false
+  });
+ }
+
+ let activeCount=0;
+ const highQueue=[];
+ const lowQueue=[];
+ const inflight=new Map();
+ const generalCache=new Map();
+ const requestTimestamps=[];
+
+ const stats={
+  totalRequests:0,
+  succeeded:0,
+  failed:0,
+  http429Count:0,
+  dailyQuotaHits:0,
+  fallbackProviderUses:0,
+  cacheHits:0,
+  cacheMisses:0,
+  dedupHits:0,
+  totalLatencyMs:0,
+  completedTimed:0,
+  promptTokens:0,
+  completionTokens:0,
+  totalTokens:0,
+  requestsByFeature:{ask:0,commentary:0,moderation:0,summary:0,other:0},
+  commentaryBatchesSent:0,
+  commentaryBallsAiCompleted:0,
+  commentaryBallsSkippedQuota:0,
+  commentaryPendingCount:0
+ };
+
+ function pruneRpm(now=Date.now()){
+  while(requestTimestamps.length&&now-requestTimestamps[0]>=60000)requestTimestamps.shift();
+ }
+ function providerOpen(p,now=Date.now()){
+  if(p.openUntil>now)return true;
+  if(p.openUntil&&p.openUntil<=now){p.openUntil=0;p.failures=0;p.quotaExhausted=false}
+  return false;
+ }
+ function recordSuccess(p,latencyMs,usage){
+  p.failures=0;p.openUntil=0;p.quotaExhausted=false;
+  stats.succeeded++;
+  stats.totalLatencyMs+=latencyMs;stats.completedTimed++;
+  if(usage){
+   stats.promptTokens+=Number(usage.prompt_tokens)||0;
+   stats.completionTokens+=Number(usage.completion_tokens)||0;
+   stats.totalTokens+=Number(usage.total_tokens)||0;
+  }
+ }
+ function recordFailure(p,err,retryAfterMs=0){
+  stats.failed++;
+  if(err.errorType==='quota'||err.errorType==='daily_quota')stats.http429Count++;
+  if(err.dailyQuota){
+   stats.dailyQuotaHits++;
+   p.quotaExhausted=true;
+   p.openUntil=Date.now()+Math.max(quotaCooldownMs,retryAfterMs);
+   return;
+  }
+  if(err.fallbackEligible){
+   p.failures++;
+   if(retryAfterMs>0)p.openUntil=Math.max(p.openUntil,Date.now()+retryAfterMs);
+   if(p.failures>=circuitThreshold)p.openUntil=Math.max(p.openUntil,Date.now()+circuitCooldownMs);
+  }
+ }
+ function canAcceptRpm(){
+  pruneRpm();
+  return requestTimestamps.length<maxRpm;
+ }
+ function pump(){
+  while(activeCount<maxConcurrency&&(highQueue.length||lowQueue.length)){
+   const job=highQueue.shift()??lowQueue.shift();
+   if(!job)break;
+   activeCount++;
+   job.run().finally(()=>{activeCount--;pump()});
+  }
+ }
+ function enqueue(priority,run){
+  const q=priority==='high'?highQueue:lowQueue;
+  if(highQueue.length+lowQueue.length>=maxQueueSize){
+   if(priority==='low')return Promise.resolve({ok:false,content:null,errorType:'queue_full',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'AI queue is full; background task skipped.'});
+   if(lowQueue.length)lowQueue.pop().resolve({ok:false,content:null,errorType:'preempted',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'Preempted by higher-priority request.'});
+   else return Promise.resolve({ok:false,content:null,errorType:'queue_full',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'AI service is busy. Please retry shortly.'});
+  }
+  return new Promise(resolve=>{
+   q.push({resolve,run:async()=>{resolve(await run())}});
+   pump();
+  });
+ }
+
+ async function executeOnProvider(p,bodyObj,timeoutMs,stream,onDelta,retriesAllowed){
+  let attempt=0;
+  while(true){
+   if(!canAcceptRpm())return {ok:false,content:null,errorType:'rpm_limit',status:429,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI requests-per-minute limit reached ('+maxRpm+' RPM). Please try again shortly.'};
+   const t0=performance.now();
+   stats.totalRequests++;
+   requestTimestamps.push(Date.now());
+   try{
+    const r=await fetch(p.url,{
+     method:'POST',
+     headers:{Authorization:'Bearer '+p.key,'Content-Type':'application/json',Connection:'keep-alive',...(stream?{Accept:'text/event-stream'}:{})},
+     body:JSON.stringify({...bodyObj,model:p.model,...(stream?{stream:true}:{})}),
+     signal:AbortSignal.timeout(timeoutMs)
+    });
+    if(!r.ok){
+     let detail='';
+     try{
+      const txt=await r.text();
+      try{detail=extractProviderError(JSON.parse(txt))}catch{detail=redactSecrets(txt).replace(/\s+/g,' ').trim().slice(0,220)}
+     }catch{}
+     const retryAfterMs=parseRetryAfterMs(r.headers.get('retry-after'));
+     const classified=classifyProviderHttpError(r.status,detail,p.url);
+     recordFailure(p,classified,retryAfterMs);
+     if(classified.retryable&&attempt<retriesAllowed&&!classified.dailyQuota){
+      attempt++;
+      const jitter=Math.floor(Math.random()*250);
+      const waitMs=retryAfterMs||Math.min(4000,350*Math.pow(2,attempt-1)+jitter);
+      await sleepMs(waitMs);
+      continue;
+     }
+     return {ok:false,content:null,provider:p.name,...classified};
+    }
+    if(stream){
+     const ct=r.headers.get('content-type')||'';
+     if(!ct.includes('text/event-stream')||!r.body){
+      const v=await r.json();
+      const content=v?.choices?.[0]?.message?.content?.trim()??'';
+      if(!content){const err={errorType:'empty',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned an empty response.'};recordFailure(p,err);return {ok:false,content:null,provider:p.name,...err}}
+      if(onDelta)onDelta(content);
+      recordSuccess(p,performance.now()-t0,v?.usage);
+      return {ok:true,content,provider:p.name,errorType:null,status:200,message:null};
+     }
+     const reader=r.body.getReader();
+     const decoder=new TextDecoder();
+     let buf='',full='',usage=null;
+     while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      buf+=decoder.decode(value,{stream:true});
+      const lines=buf.split(/\r?\n/);
+      buf=lines.pop()||'';
+      for(const line of lines){
+       const trimmed=line.trim();
+       if(!trimmed.startsWith('data:'))continue;
+       const payload=trimmed.slice(5).trim();
+       if(!payload||payload==='[DONE]')continue;
+       try{
+        const parsed=JSON.parse(payload);
+        if(parsed?.usage)usage=parsed.usage;
+        const chunk=parsed?.choices?.[0]?.delta?.content??parsed?.choices?.[0]?.message?.content??'';
+        if(chunk){full+=chunk;if(onDelta)onDelta(chunk)}
+       }catch{}
+      }
+     }
+     const content=full.trim();
+     if(!content){const err={errorType:'empty',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned an empty response.'};recordFailure(p,err);return {ok:false,content:null,provider:p.name,...err}}
+     recordSuccess(p,performance.now()-t0,usage);
+     return {ok:true,content,provider:p.name,errorType:null,status:200,message:null};
+    }
+    const v=await r.json();
+    const content=v?.choices?.[0]?.message?.content?.trim()??'';
+    if(!content){const err={errorType:'empty',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned an empty response.'};recordFailure(p,err);return {ok:false,content:null,provider:p.name,...err}}
+    recordSuccess(p,performance.now()-t0,v?.usage);
+    return {ok:true,content,provider:p.name,errorType:null,status:200,message:null};
+   }catch(e){
+    const isTimeout=e?.name==='TimeoutError'||e?.name==='AbortError';
+    const err={errorType:isTimeout?'timeout':'network',status:isTimeout?504:503,dailyQuota:false,retryable:!isTimeout,fallbackEligible:true,message:isTimeout?'AI provider timed out. Please retry.':'Unable to reach the AI provider. Please retry.'};
+    recordFailure(p,err);
+    if(err.retryable&&attempt<retriesAllowed){
+     attempt++;
+     await sleepMs(300+Math.floor(Math.random()*200));
+     continue;
+    }
+    return {ok:false,content:null,provider:p.name,...err};
+   }
+  }
+ }
+
+ async function request({feature='other',priority='high',system,input,maxTokens=64,timeoutMs=4500,stream=false,onDelta=null,dedupeKey=null,retries=null}){
+  if(!providers.length)return {ok:false,content:null,errorType:'missing_key',status:0,dailyQuota:false,retryable:false,fallbackEligible:false,message:'LLM_API_KEY is not configured.'};
+  if(dedupeKey&&inflight.has(dedupeKey)){stats.dedupHits++;return inflight.get(dedupeKey)}
+  const feat=stats.requestsByFeature[feature]!==undefined?feature:'other';
+  stats.requestsByFeature[feat]++;
+  const retryBudget=retries!==null?retries:(priority==='high'?maxRetries:0);
+  const bodyObj={temperature:0,max_tokens:maxTokens,messages:[{role:'system',content:system},{role:'user',content:JSON.stringify(input)}]};
+  const promise=enqueue(priority,async()=>{
+   let lastErr=null;
+   for(let i=0;i<providers.length;i++){
+    const p=providers[i];
+    if(providerOpen(p)){
+     lastErr={ok:false,content:null,provider:p.name,errorType:p.quotaExhausted?'daily_quota':'circuit_open',status:p.quotaExhausted?429:503,dailyQuota:p.quotaExhausted,retryable:false,fallbackEligible:true,message:p.quotaExhausted?'AI provider daily quota or billing limit exceeded (circuit open).':'AI provider temporarily paused after repeated failures (circuit open).'};
+     continue;
+    }
+    const res=await executeOnProvider(p,bodyObj,timeoutMs,stream,onDelta,retryBudget);
+    if(res.ok){if(i>0)stats.fallbackProviderUses++;return res}
+    lastErr=res;
+    // Never switch providers automatically for invalid credentials or configuration errors.
+    if(!res.fallbackEligible)return res;
+   }
+   return lastErr??{ok:false,content:null,errorType:'unavailable',status:503,dailyQuota:false,retryable:false,fallbackEligible:false,message:'All configured AI providers are temporarily unavailable.'};
+  });
+  if(dedupeKey){
+   inflight.set(dedupeKey,promise);
+   promise.finally(()=>inflight.delete(dedupeKey));
+  }
+  return promise;
+ }
+
+ function getCachedGeneral(question){
+  const key=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
+  const hit=generalCache.get(key);
+  if(!hit)return null;
+  if(Date.now()>hit.expiresAt){generalCache.delete(key);return null}
+  stats.cacheHits++;
+  return hit.value;
+ }
+ function setCachedGeneral(question,value){
+  const key=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
+  if(!key||!value)return;
+  if(generalCache.size>=cacheMaxEntries){
+   const oldest=generalCache.keys().next().value;
+   if(oldest!==undefined)generalCache.delete(oldest);
+  }
+  generalCache.set(key,{value,expiresAt:Date.now()+cacheTtlMs});
+  stats.cacheMisses++;
+ }
+ function noteCommentaryBatch(ballCount){stats.commentaryBatchesSent++;stats.commentaryPendingCount=Math.max(0,stats.commentaryPendingCount)}
+ function setCommentaryPending(n){stats.commentaryPendingCount=n}
+ function noteCommentaryResult(completed,skippedQuota=0){stats.commentaryBallsAiCompleted+=completed;stats.commentaryBallsSkippedQuota+=skippedQuota}
+ function isAvailable(){
+  if(!providers.length)return false;
+  return providers.some(p=>!providerOpen(p));
+ }
+ function hasConfiguredProvider(){return providers.length>0}
+ function getMetrics(){
+  pruneRpm();
+  const totalLookups=stats.cacheHits+stats.cacheMisses;
+  return {
+   totalRequests:stats.totalRequests,
+   requestsPerMinute:requestTimestamps.length,
+   maxRpm,
+   requestsByFeature:{...stats.requestsByFeature},
+   succeeded:stats.succeeded,
+   failed:stats.failed,
+   http429Count:stats.http429Count,
+   dailyQuotaHits:stats.dailyQuotaHits,
+   averageLatencyMs:stats.completedTimed?+(stats.totalLatencyMs/stats.completedTimed).toFixed(2):0,
+   tokens:{prompt:stats.promptTokens,completion:stats.completionTokens,total:stats.totalTokens},
+   queueSize:highQueue.length+lowQueue.length,
+   highQueueSize:highQueue.length,
+   lowQueueSize:lowQueue.length,
+   cacheHits:stats.cacheHits,
+   cacheMisses:stats.cacheMisses,
+   cacheHitRate:totalLookups?+(stats.cacheHits/totalLookups).toFixed(3):0,
+   dedupHits:stats.dedupHits,
+   fallbackProviderUses:stats.fallbackProviderUses,
+   commentary:{
+    batchesSent:stats.commentaryBatchesSent,
+    ballsAiCompleted:stats.commentaryBallsAiCompleted,
+    ballsPending:stats.commentaryPendingCount,
+    ballsSkippedQuota:stats.commentaryBallsSkippedQuota
+   },
+   providers:providers.map(p=>({
+    name:p.name,
+    model:p.model,
+    circuitOpen:providerOpen(p),
+    quotaExhausted:p.quotaExhausted,
+    cooldownRemainingMs:Math.max(0,p.openUntil-Date.now())
+   }))
+  };
+ }
+ return {request,getCachedGeneral,setCachedGeneral,noteCommentaryBatch,setCommentaryPending,noteCommentaryResult,isAvailable,hasConfiguredProvider,getMetrics};
+}

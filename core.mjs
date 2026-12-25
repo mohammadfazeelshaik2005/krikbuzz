@@ -205,6 +205,31 @@ export function snapshotMeta(snapshot){
   timestamp:snapshot.timestamp
  };
 }
+export function buildCompactPromptSnapshot(snapshot){
+ if(!snapshot)return null;
+ return {
+  match:snapshot.battingTeam+' vs '+snapshot.bowlingTeam,
+  round:snapshot.round,
+  innings:snapshot.inningsInRound,
+  score:`${snapshot.team} ${snapshot.runs}/${snapshot.wickets} (${snapshot.overs} ov, seq #${snapshot.seq})`,
+  runRate:snapshot.runRate,
+  extras:snapshot.extras,
+  fours:snapshot.totalFours,
+  sixes:snapshot.totalSixes,
+  target:snapshot.target,
+  runsNeeded:snapshot.runsNeeded,
+  ballsRemaining:snapshot.ballsRemaining,
+  requiredRunRate:snapshot.requiredRunRate,
+  previousInnings:snapshot.previousInnings,
+  striker:snapshot.striker?`${snapshot.striker.name} ${snapshot.striker.runs}(${snapshot.striker.balls})`:null,
+  nonStriker:snapshot.nonStriker?`${snapshot.nonStriker.name} ${snapshot.nonStriker.runs}(${snapshot.nonStriker.balls})`:null,
+  partnership:snapshot.currentPartnership,
+  topBatters:snapshot.batters.slice(0,5).map(b=>`${b.name} ${b.runs}(${b.balls}) SR ${b.strikeRate}${b.out?' out':''}`),
+  topBowlers:snapshot.bowlers.slice(0,5).map(bw=>`${bw.name} ${bw.wickets}/${bw.runs} (${bw.overs} ov, econ ${bw.economy})`),
+  lastOver:snapshot.lastOverSummary?.summary??null,
+  lastBall:snapshot.lastBall?`${snapshot.lastBall.displayOver} ${snapshot.lastBall.commentary}`:null
+ };
+}
 export function findPlayerFact(q,b){
  if(!b||!q)return null;
  const lower=String(q).toLowerCase();

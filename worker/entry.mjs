@@ -9,7 +9,7 @@ const worker={async fetch(request,env,ctx){const url=new URL(request.url),path=u
   let closed=false,seq=since,chatId=0,busy=false,timer;
   const service=createService(d1Adapter(env.DB),env,()=>{},p=>ctx.waitUntil(p.catch(()=>{})));
   const send=o=>{if(!closed){try{server.send(JSON.stringify(o))}catch{closed=true}}};
-  const pump=async()=>{if(busy||closed)return;busy=true;try{await service.advanceClock();const missed=await service.balls(seq);for(const b of missed){if(b.seq>seq){send(b);seq=b.seq}}const messages=await service.chats(chatId);for(const m of messages){send({type:'chat',message:m});chatId=m.id}if(missed.some(b=>b.overComplete))send({type:'leaderboard',leaderboard:await service.leaders()})}catch(e){console.error(e)}finally{busy=false;if(!closed)timer=setTimeout(pump,400)}};
+  const pump=async()=>{if(busy||closed)return;busy=true;try{await service.advanceClock();const missed=await service.balls(seq);for(const b of missed){if(b.seq>seq){send(b);seq=b.seq}}const messages=await service.chats(chatId);for(const m of messages){send({type:'chat',message:m});chatId=m.id}if(missed.some(b=>b.overComplete))send({type:'leaderboard',leaderboard:await service.leaders()})}catch(e){console.error(e)}finally{busy=false;if(!closed)timer=setTimeout(pump,250)}};
   server.addEventListener('close',()=>{closed=true;clearTimeout(timer)});server.addEventListener('error',()=>{closed=true;clearTimeout(timer)});server.addEventListener('message',()=>{if(!busy){clearTimeout(timer);ctx.waitUntil(pump())}});
   ctx.waitUntil((async()=>{await service.initialize();await pump();send({type:'ready',lastSeq:seq})})());
   return new Response(null,{status:101,webSocket:client});
