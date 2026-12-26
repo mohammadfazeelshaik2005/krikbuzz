@@ -6,9 +6,9 @@ try {
   const db = await createPostgresDb(target.raw, { runMigration: true, maxPool: 2 });
 
   const tables = await db.all(
-    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('users','sessions','balls','predictions','chat','ai_conversations') ORDER BY table_name"
+    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('users','sessions','balls','predictions','chat','ai_conversations','commentary_jobs') ORDER BY table_name"
   );
-  console.log(`Verified tables (${tables.length}/6):`, tables.map(t => t.table_name).join(', '));
+  console.log(`Verified tables (${tables.length}/7):`, tables.map(t => t.table_name).join(', '));
 
   // Verify read/write safely inside a rolled-back transaction (preserves existing records, leaves zero test rows).
   await db.rawClient.begin(async tx => {

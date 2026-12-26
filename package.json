@@ -15,6 +15,7 @@
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
     "drizzle-orm": "^0.44.0",
     "postgres": "^3.4.5"
   },

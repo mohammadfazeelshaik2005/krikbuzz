@@ -392,7 +392,10 @@ test('chat moderation fails closed on HTTP 429 quota exhaustion',async()=>{
   await svc.initialize();
   const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'mod@test.local',password:'password123',name:'Mod Tester'})}))).json();
   const chatRes=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Great shot!'})}));
-  assert.equal(chatRes.status,429);
+  assert.equal(chatRes.status,503);
+  const errBody=await chatRes.json();
+  assert.equal(errBody.error,'Chat is temporarily unavailable. Please try again shortly.');
+  assert.equal(/circuit|quota|billing|provider/i.test(errBody.error),false);
   const rows=await svc.chats(0);
   assert.equal(rows.length,0,'Unmoderated message must never be persisted');
  }finally{
@@ -705,6 +708,110 @@ test('repeated AI-rejected chat spam is blocked from cache and capped without bu
   assert.equal((await svc.chats(0)).length,0);
  }finally{
   db.sqlite.close();modServer.close();
+ }
+});
+
+test('chat ISO timestamps, ALLOW cache, clientMessageId retry dedupe, and Gemini->Groq moderation fallback',async()=>{
+ let pCalls=0,sCalls=0;
+ const primary=http.createServer((req,res)=>{req.resume();req.on('end',()=>{pCalls++;res.writeHead(429,{'Content-Type':'application/json'});res.end(JSON.stringify([{error:{code:429,message:'RPD quota exceeded, try again in 10m'}}]))})});
+ const secondary=http.createServer((req,res)=>{req.resume();req.on('end',()=>{sCalls++;res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({choices:[{message:{content:'ALLOW'}}]}))})});
+ await new Promise(r=>primary.listen(0,'127.0.0.1',r));
+ await new Promise(r=>secondary.listen(0,'127.0.0.1',r));
+ const db=makeDb();
+ const events=[];
+ const svc=createService(db,{
+  LLM_API_KEY:'p-key',LLM_BASE_URL:'http://127.0.0.1:'+primary.address().port,LLM_MODEL:'mock-p',
+  FALLBACK_LLM_API_KEY:'s-key',FALLBACK_LLM_BASE_URL:'http://127.0.0.1:'+secondary.address().port,FALLBACK_LLM_MODEL:'mock-s'
+ },e=>events.push(e));
+ try{
+  await svc.initialize();
+  const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'iso@test.local',password:'password123',name:'ISO Tester'})}))).json();
+  // Send "Hi" — Gemini hits 429, automatically switches to Groq secondary
+  const r1=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Hi',clientMessageId:'cm-retry-001'})}));
+  assert.equal(r1.status,201);
+  const b1=await r1.json();
+  assert.match(b1.message.createdAt,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(pCalls,1);
+  assert.equal(sCalls,1);
+  // Retrying same clientMessageId does NOT create a duplicate message or call AI again
+  const rRetry=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Hi',clientMessageId:'cm-retry-001'})}));
+  assert.equal(rRetry.status,200);
+  assert.equal((await rRetry.json()).message.id,b1.message.id);
+  // Sending "Hi" again with a new clientMessageId hits cached ALLOW verdict (0 extra AI calls!)
+  const r2=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Hi',clientMessageId:'cm-retry-002'})}));
+  assert.equal(r2.status,201);
+  assert.equal(sCalls,1,'Cached ALLOW verdict must skip extra AI moderation call');
+  // WebSocket broadcast carries exact same ISO 8601 UTC timestamp
+  assert.match(events.find(e=>e.type==='chat').message.createdAt,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  // Verify GET /chat returns ISO timestamps and no duplicates for retries
+  const list=(await (await svc.api(new Request('http://localhost/api/matches/demo/chat?since=0'))).json()).messages;
+  assert.equal(list.length,2);
+  assert.match(list[0].createdAt,/^\d{4}-\d{2}-\d{2}T/);
+  // Verify 422 message wording
+  const bad=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'you are a fucking idiot'})}));
+  assert.equal(bad.status,422);
+  assert.equal((await bad.json()).error,'Your message violates our community guidelines.');
+ }finally{
+  db.sqlite.close();primary.close();secondary.close();
+ }
+});
+
+test('hybrid local moderation handles ALLOW/BLOCK locally (0 external calls) and escalates UNCERTAIN; commentary_jobs persists',async()=>{
+ let extCalls=0;
+ const extServer=http.createServer((req,res)=>{
+  let body='';
+  req.on('data',c=>body+=c);
+  req.on('end',()=>{
+   extCalls++;
+   const parsed=JSON.parse(body);
+   if(parsed.messages[0].content.includes('commentator')){
+    const p=JSON.parse(parsed.messages[1].content);
+    const out=p.deliveries.map(d=>({seq:d.seq,commentary:`${d.batter} scores ${d.runs} runs off ${d.bowler}.`}));
+    res.writeHead(200,{'Content-Type':'application/json'});
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(out)}}]}));
+    return;
+   }
+   res.writeHead(200,{'Content-Type':'application/json'});
+   res.end(JSON.stringify({choices:[{message:{content:'ALLOW'}}]}));
+  });
+ });
+ await new Promise(r=>extServer.listen(0,'127.0.0.1',r));
+ const mockLocal={
+  enabled:()=>true,
+  classify:async text=>{
+   if(/toxic/i.test(text))return {decision:'BLOCK',score:0.95,label:'toxic',latencyMs:3};
+   if(/grayzone/i.test(text))return {decision:'UNCERTAIN',score:0.55,label:'toxic',latencyMs:3};
+   return {decision:'ALLOW',score:0.01,label:'toxic',latencyMs:3};
+  },
+  getStats:()=>({enabled:true,loaded:true,model:'mock-toxic-bert',calls:3})
+ };
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:'k',LLM_BASE_URL:'http://127.0.0.1:'+extServer.address().port,LLM_MODEL:'mock',AI_COMMENTARY_BATCH_SIZE:'2'},()=>{},p=>p.catch(()=>{}),null,mockLocal);
+ try{
+  await svc.initialize();
+  const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'hyb@test.local',password:'password123',name:'Hybrid'})}))).json();
+  // 1. Local ALLOW -> 201, 0 external calls
+  const ok=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Great shot!'})}));
+  assert.equal(ok.status,201);
+  assert.equal(extCalls,0);
+  // 2. Local BLOCK -> 422, 0 external calls
+  const blk=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'super toxic comment'})}));
+  assert.equal(blk.status,422);
+  assert.equal(extCalls,0);
+  // 3. Local UNCERTAIN -> escalates to external AI (extCalls becomes 1)
+  const unc=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'grayzone cricket banter'})}));
+  assert.equal(unc.status,201);
+  assert.equal(extCalls,1);
+  // 4. Persistent commentary_jobs table tracks batched AI commentary completion
+  await svc.tick(Date.now(),{kind:'four'});
+  await svc.tick(Date.now()+3000,{kind:'single'});
+  await sleep(120);
+  const status=await (await svc.api(new Request('http://localhost/api/ai/status'))).json();
+  assert.equal(status.commentaryJobs.done,2);
+  assert.equal(status.localModeration.enabled,true);
+  assert.ok(status.featureRpmBudgets.commentary>0);
+ }finally{
+  db.sqlite.close();extServer.close();
  }
 });
 

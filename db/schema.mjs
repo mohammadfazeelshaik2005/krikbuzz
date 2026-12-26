@@ -96,3 +96,20 @@ export const aiConversations = pgTable(
     check('ai_conversations_role_check', sql`${t.role} IN ('user','assistant')`)
   ]
 );
+
+export const commentaryJobs = pgTable(
+  'commentary_jobs',
+  {
+    seq: integer('seq').primaryKey(),
+    status: text('status').notNull().default('pending'),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    nextRetryAt: bigint('next_retry_at', { mode: 'number' }).notNull().default(0),
+    provider: text('provider'),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull()
+  },
+  t => [
+    index('commentary_jobs_due').on(t.status, t.nextRetryAt, t.seq),
+    check('commentary_jobs_status_check', sql`${t.status} IN ('pending','processing','done','failed')`)
+  ]
+);

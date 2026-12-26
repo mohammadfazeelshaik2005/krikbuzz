@@ -7,6 +7,7 @@ import {createHash} from 'node:crypto';
 import {createService} from './service.mjs';
 import {createRedisStore} from './redis.mjs';
 import {createPostgresDb} from './db/adapter.mjs';
+import {createLocalModerator} from './moderation-local.mjs';
 import {INTERVAL} from './core.mjs';
 const root=dirname(fileURLToPath(import.meta.url));
 let db,closeDb;
@@ -24,12 +25,14 @@ if(process.env.DATABASE_URL&&process.env.DB_FILE!==':memory:'){
  closeDb=async()=>sqlite.close();
 }
 const redis=createRedisStore(process.env);
+// Default to opt-in unless benchmarked for your container RAM (LOCAL_MODERATION_ENABLED=true).
+const localModerator=createLocalModerator({LOCAL_MODERATION_ENABLED:'false',...process.env});
 const clients=new Set();
 let simulatorTimer=null;
 function frame(data,opcode=1){const body=Buffer.isBuffer(data)?data:Buffer.from(data);let header;if(body.length<126)header=Buffer.from([0x80|opcode,body.length]);else if(body.length<65536){header=Buffer.alloc(4);header[0]=0x80|opcode;header[1]=126;header.writeUInt16BE(body.length,2)}else{header=Buffer.alloc(10);header[0]=0x80|opcode;header[1]=127;header.writeBigUInt64BE(BigInt(body.length),2)}return Buffer.concat([header,body])}
 function send(c,event){if(c.socket.destroyed)return;if(c.socket.writableLength>1024*1024){c.socket.destroy();return}c.socket.write(frame(JSON.stringify(event)))}
 function broadcast(event){for(const c of clients){if(c.replaying)c.pending.push(event);else if(event.type!=='ball'||event.seq>c.last){send(c,event);if(event.type==='ball')c.last=event.seq}}}
-const service=createService(db,process.env,broadcast,p=>p.catch(()=>{}),redis);
+const service=createService(db,process.env,broadcast,p=>p.catch(()=>{}),redis,localModerator);
 const mime={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.webmanifest':'application/manifest+json','.svg':'image/svg+xml'};
 const files=new Set(['index.html','app.js','styles.css','manifest.webmanifest','sw.js','icon.svg']);
 const server=http.createServer(async(req,res)=>{try{const path=new URL(req.url,'http://localhost').pathname;if(path.startsWith('/api/')){let chunks=[],size=0;for await(const chunk of req){size+=chunk.length;if(size>16384){res.writeHead(413,{'Content-Type':'application/json'});return res.end(JSON.stringify({error:'Request too large'}))}chunks.push(chunk)}const request=new Request('http://localhost'+req.url,{method:req.method,headers:req.headers,body:['GET','HEAD'].includes(req.method)?undefined:Buffer.concat(chunks)});const response=await service.api(request);res.writeHead(response.status,Object.fromEntries(response.headers));return res.end(Buffer.from(await response.arrayBuffer()))}const filename=path==='/'?'index.html':path.slice(1);if(!files.has(filename)){res.writeHead(404);return res.end('Not found')}res.writeHead(200,{'Content-Type':mime[filename.slice(filename.lastIndexOf('.'))]||'application/octet-stream','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff'});res.end(readFileSync(resolve(root,'public',filename)))}catch(e){console.error(e);res.writeHead(500);res.end('Server error')}});
@@ -45,6 +48,7 @@ function logStartupDiagnostics(){
   port:server.address()?.port??(Number(process.env.PORT)||3000),
   database:{dialect:db.dialect,configured:Boolean(process.env.DATABASE_URL&&process.env.DB_FILE!==':memory:'),pooler:Boolean(db.info?.pooler),ssl:Boolean(db.info?.ssl)},
   redis:{mode:redis.mode,configured:redis.isEnabled()},
+  localModeration:{enabled:localModerator.enabled(),model:localModerator.getStats().model},
   adminBootstrap:adminSet?'configured':'not_configured',
   ai:{
    mode:aiMetrics.providers.length?'llm':'grounded',

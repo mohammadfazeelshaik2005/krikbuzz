@@ -11,7 +11,7 @@ COPY --chown=node:node package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # Copy application source (secrets are excluded via .dockerignore).
-COPY --chown=node:node core.mjs redis.mjs ai.mjs service.mjs server.mjs ./
+COPY --chown=node:node core.mjs redis.mjs ai.mjs moderation-local.mjs service.mjs server.mjs ./
 COPY --chown=node:node db ./db
 COPY --chown=node:node public ./public
 COPY --chown=node:node drizzle ./drizzle

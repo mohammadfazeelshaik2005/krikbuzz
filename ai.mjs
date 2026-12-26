@@ -19,14 +19,21 @@ export function extractProviderError(errBody){
 }
 export function isDailyQuotaError(status,detail=''){
  if(status!==429)return false;
- return /exceeded your current quota|billing|per.?day|daily|free_tier.*quota|insufficient_quota/i.test(String(detail));
+ return /exceeded your current quota|billing|per.?day|daily|\brpd\b|free_tier.*quota|insufficient_quota/i.test(String(detail));
 }
-export function parseRetryAfterMs(headerVal){
- if(!headerVal)return 0;
- const s=String(headerVal).trim();
- if(/^\d+(?:\.\d+)?$/.test(s))return Math.min(10000,Math.max(0,Math.round(Number(s)*1000)));
- const ts=Date.parse(s);
- if(Number.isFinite(ts))return Math.min(10000,Math.max(0,ts-Date.now()));
+export function parseRetryAfterMs(headerVal,detail=''){
+ if(headerVal){
+  const s=String(headerVal).trim();
+  if(/^\d+(?:\.\d+)?$/.test(s))return Math.min(60000,Math.max(0,Math.round(Number(s)*1000)));
+  const ts=Date.parse(s);
+  if(Number.isFinite(ts))return Math.min(60000,Math.max(0,ts-Date.now()));
+ }
+ // Parse hints like "try again in 14m24s" or "try again in 12.5s" from provider JSON messages.
+ const m=String(detail||'').match(/try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+ if(m&&(m[1]||m[2]||m[3])){
+  const ms=((Number(m[1])||0)*3600+(Number(m[2])||0)*60+(Number(m[3])||0))*1000;
+  if(ms>0)return Math.min(3600000,Math.round(ms));
+ }
  return 0;
 }
 const cleanEnv=v=>{const s=String(v??'').trim();return (!s||/^your_/i.test(s))?'':s};
@@ -61,6 +68,12 @@ export function createAiManager(env={},redis=null){
  const chatRpmLimit=clampInt(env.AI_CHAT_REQUESTS_PER_MINUTE,1,1000,30);
  const chatDailyLimit=clampInt(env.AI_CHAT_DAILY_LIMIT,1,50000,500);
  const maxRpm=clampInt(env.AI_MAX_RPM,1,1000,Math.max(chatRpmLimit,30));
+ // Separate per-feature RPM budgets so background commentary never drains interactive quotas.
+ const commentaryMaxRpm=clampInt(env.AI_COMMENTARY_MAX_RPM,1,200,Math.max(4,Math.floor(maxRpm*0.35)));
+ const askMaxRpm=clampInt(env.AI_ASK_MAX_RPM,1,500,Math.max(10,Math.floor(maxRpm*0.5)));
+ const moderationMaxRpm=clampInt(env.AI_MODERATION_MAX_RPM,1,500,Math.max(10,Math.floor(maxRpm*0.5)));
+ const featureRpmLimits={commentary:commentaryMaxRpm,ask:askMaxRpm,moderation:moderationMaxRpm,summary:Math.max(2,Math.floor(maxRpm*0.2)),other:maxRpm};
+ const featureTimestamps={commentary:[],ask:[],moderation:[],summary:[],other:[]};
  const maxConcurrency=clampInt(env.AI_MAX_CONCURRENCY,1,16,3);
  const maxQueueSize=clampInt(env.AI_MAX_QUEUE_SIZE,1,100,24);
  const circuitThreshold=clampInt(env.AI_CIRCUIT_THRESHOLD,1,20,3);
@@ -100,13 +113,32 @@ export function createAiManager(env={},redis=null){
    failures:0,openUntil:0,quotaExhausted:false
   });
  }
+ // Optional dedicated lightweight moderation provider/model (uses primary/secondary if unset).
+ const modProviders=[];
+ const modKey=cleanEnv(env.MODERATION_LLM_API_KEY);
+ if(modKey){
+  const modBase=cleanEnv(env.MODERATION_LLM_BASE_URL)||inferDefaultBaseUrl(modKey,'https://generativelanguage.googleapis.com/v1beta/openai');
+  const modUrl=normalizeChatCompletionsUrl(modBase);
+  const modModel=cleanEnv(env.MODERATION_LLM_MODEL)||inferDefaultModel(modUrl,'gemini-3.5-flash-lite');
+  modProviders.push({
+   name:'moderation',
+   key:modKey,
+   url:modUrl,
+   host:(()=>{try{return new URL(modUrl).hostname}catch{return 'invalid-url'}})(),
+   model:modModel,
+   failures:0,openUntil:0,quotaExhausted:false
+  });
+ }
 
  let activeCount=0;
- const highQueue=[];
- const lowQueue=[];
+ // Separate priority queues so background commentary never blocks moderation or Ask the Match.
+ const moderationQueue=[];
+ const askQueue=[];
+ const commentaryQueue=[];
  const inflight=new Map();
  const generalCache=new Map();
  const requestTimestamps=[];
+ const reserveRatio=0.6; // Background commentary yields above 60% RPM budget.
 
  const stats={
   totalRequests:0,
@@ -132,6 +164,15 @@ export function createAiManager(env={},redis=null){
 
  function pruneRpm(now=Date.now()){
   while(requestTimestamps.length&&now-requestTimestamps[0]>=60000)requestTimestamps.shift();
+  for(const arr of Object.values(featureTimestamps)){
+   while(arr.length&&now-arr[0]>=60000)arr.shift();
+  }
+ }
+ function canAcceptFeatureRpm(feature){
+  pruneRpm();
+  const f=featureTimestamps[feature]?feature:'other';
+  const lim=featureRpmLimits[f]??maxRpm;
+  return requestTimestamps.length<maxRpm&&featureTimestamps[f].length<lim;
  }
  function providerOpen(p,now=Date.now()){
   if(p.openUntil>now)return true;
@@ -167,19 +208,20 @@ export function createAiManager(env={},redis=null){
   pruneRpm();
   return requestTimestamps.length<maxRpm;
  }
+ function totalQueueSize(){return moderationQueue.length+askQueue.length+commentaryQueue.length}
  function pump(){
-  while(activeCount<maxConcurrency&&(highQueue.length||lowQueue.length)){
-   const job=highQueue.shift()??lowQueue.shift();
+  while(activeCount<maxConcurrency&&totalQueueSize()>0){
+   const job=moderationQueue.shift()??askQueue.shift()??commentaryQueue.shift();
    if(!job)break;
    activeCount++;
    job.run().finally(()=>{activeCount--;pump()});
   }
  }
- function enqueue(priority,run){
-  const q=priority==='high'?highQueue:lowQueue;
-  if(highQueue.length+lowQueue.length>=maxQueueSize){
+ function enqueue(feature,priority,run){
+  const q=feature==='moderation'?moderationQueue:(priority==='high'?askQueue:commentaryQueue);
+  if(totalQueueSize()>=maxQueueSize){
    if(priority==='low')return Promise.resolve({ok:false,content:null,errorType:'queue_full',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'AI queue is full; background task skipped.'});
-   if(lowQueue.length)lowQueue.pop().resolve({ok:false,content:null,errorType:'preempted',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'Preempted by higher-priority request.'});
+   if(commentaryQueue.length)commentaryQueue.pop().resolve({ok:false,content:null,errorType:'preempted',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'Preempted by higher-priority request.'});
    else return Promise.resolve({ok:false,content:null,errorType:'queue_full',status:429,fallbackEligible:false,retryable:false,dailyQuota:false,message:'AI service is busy. Please retry shortly.'});
   }
   return new Promise(resolve=>{
@@ -208,13 +250,13 @@ export function createAiManager(env={},redis=null){
       const txt=await r.text();
       try{detail=extractProviderError(JSON.parse(txt))}catch{detail=redactSecrets(txt).replace(/\s+/g,' ').trim().slice(0,220)}
      }catch{}
-     const retryAfterMs=parseRetryAfterMs(r.headers.get('retry-after'));
+     const retryAfterMs=parseRetryAfterMs(r.headers.get('retry-after'),detail);
      const classified=classifyProviderHttpError(r.status,detail,p.url);
      recordFailure(p,classified,retryAfterMs);
      if(classified.retryable&&attempt<retriesAllowed&&!classified.dailyQuota){
       attempt++;
       const jitter=Math.floor(Math.random()*250);
-      const waitMs=retryAfterMs||Math.min(4000,350*Math.pow(2,attempt-1)+jitter);
+      const waitMs=Math.min(4000,retryAfterMs||350*Math.pow(2,attempt-1)+jitter);
       await sleepMs(waitMs);
       continue;
      }
@@ -277,20 +319,32 @@ export function createAiManager(env={},redis=null){
  }
 
  async function request({feature='other',priority='high',system,input,maxTokens=64,timeoutMs=4500,stream=false,onDelta=null,dedupeKey=null,retries=null}){
-  if(!providers.length)return {ok:false,content:null,errorType:'missing_credentials',status:503,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI assistant is temporarily unavailable (provider credentials not configured on server).'};
+  const chain=feature==='moderation'&&modProviders.length?[...modProviders,...providers]:providers;
+  if(!chain.length)return {ok:false,content:null,errorType:'missing_credentials',status:503,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI assistant is temporarily unavailable (provider credentials not configured on server).'};
+  // Reserve interactive capacity: skip background commentary when RPM usage exceeds 60% budget.
+  if(priority==='low'){
+   pruneRpm();
+   if(requestTimestamps.length>=Math.max(1,Math.floor(maxRpm*reserveRatio))){
+    return {ok:false,content:null,errorType:'reserved_capacity',status:429,dailyQuota:false,retryable:false,fallbackEligible:false,message:'Reserved AI capacity for interactive moderation and chat.'};
+   }
+  }
   if(dedupeKey&&inflight.has(dedupeKey)){stats.dedupHits++;return inflight.get(dedupeKey)}
   const feat=stats.requestsByFeature[feature]!==undefined?feature:'other';
+  if(!canAcceptFeatureRpm(feat)){
+   return {ok:false,content:null,errorType:'feature_budget',status:429,dailyQuota:false,retryable:false,fallbackEligible:false,message:`AI ${feat} RPM budget reached (${featureRpmLimits[feat]} RPM).`};
+  }
   stats.requestsByFeature[feat]++;
   const retryBudget=retries!==null?retries:(priority==='high'?maxRetries:0);
   const bodyObj={temperature:0,max_tokens:maxTokens,messages:[{role:'system',content:system},{role:'user',content:JSON.stringify(input)}]};
-  const promise=enqueue(priority,async()=>{
+  const promise=enqueue(feature,priority,async()=>{
    let lastErr=null;
-   for(let i=0;i<providers.length;i++){
-    const p=providers[i];
+   for(let i=0;i<chain.length;i++){
+    const p=chain[i];
     if(providerOpen(p)){
      lastErr={ok:false,content:null,provider:p.name,errorType:p.quotaExhausted?'daily_quota':'circuit_open',status:p.quotaExhausted?429:503,dailyQuota:p.quotaExhausted,retryable:false,fallbackEligible:true,message:p.quotaExhausted?'AI provider daily quota or billing limit exceeded (circuit open).':'AI provider temporarily paused after repeated failures (circuit open).'};
      continue;
     }
+    featureTimestamps[feat].push(Date.now());
     const res=await executeOnProvider(p,bodyObj,timeoutMs,stream,onDelta,retryBudget);
     if(res.ok){if(i>0)stats.fallbackProviderUses++;return res}
     lastErr=res;
@@ -353,7 +407,8 @@ export function createAiManager(env={},redis=null){
   if(!providers.length)return false;
   return providers.some(p=>!providerOpen(p));
  }
- function hasConfiguredProvider(){return providers.length>0}
+ function hasConfiguredProvider(){return providers.length>0||modProviders.length>0}
+ function hasModerationProvider(){return providers.length>0||modProviders.length>0}
  function getMetrics(){
   pruneRpm();
   const totalLookups=stats.cacheHits+stats.cacheMisses;
@@ -361,6 +416,8 @@ export function createAiManager(env={},redis=null){
    totalRequests:stats.totalRequests,
    requestsPerMinute:requestTimestamps.length,
    maxRpm,
+   featureRpmBudgets:{...featureRpmLimits},
+   featureRpmUsed:Object.fromEntries(Object.entries(featureTimestamps).map(([k,v])=>[k,v.length])),
    chatLimits:{requestsPerMinute:chatRpmLimit,dailyLimit:chatDailyLimit},
    requestsByFeature:{...stats.requestsByFeature},
    succeeded:stats.succeeded,
@@ -369,9 +426,10 @@ export function createAiManager(env={},redis=null){
    dailyQuotaHits:stats.dailyQuotaHits,
    averageLatencyMs:stats.completedTimed?+(stats.totalLatencyMs/stats.completedTimed).toFixed(2):0,
    tokens:{prompt:stats.promptTokens,completion:stats.completionTokens,total:stats.totalTokens},
-   queueSize:highQueue.length+lowQueue.length,
-   highQueueSize:highQueue.length,
-   lowQueueSize:lowQueue.length,
+   queueSize:totalQueueSize(),
+   queues:{moderation:moderationQueue.length,ask:askQueue.length,commentary:commentaryQueue.length},
+   highQueueSize:moderationQueue.length+askQueue.length,
+   lowQueueSize:commentaryQueue.length,
    cacheHits:stats.cacheHits,
    cacheMisses:stats.cacheMisses,
    cacheHitRate:totalLookups?+(stats.cacheHits/totalLookups).toFixed(3):0,

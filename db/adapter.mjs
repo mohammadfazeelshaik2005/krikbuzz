@@ -182,10 +182,20 @@ export async function createPostgresDb(databaseUrl, { runMigration = true, maxPo
     throw classifyDbError(e, info);
   }
 
+  // Restore camelCase aliases folded to lowercase by PostgreSQL and normalize BIGINT strings.
+  const aliasMap = {
+    userid: 'userId',
+    createdat: 'createdAt',
+    actualbucket: 'actualBucket',
+    sourceseq: 'sourceSeq',
+    showsnapshot: 'showSnapshot',
+    snapshotjson: 'snapshotJson'
+  };
   function normalizeRow(row) {
     if (!row) return null;
     const out = {};
-    for (const [k, v] of Object.entries(row)) {
+    for (const [rawKey, v] of Object.entries(row)) {
+      const k = aliasMap[rawKey] ?? rawKey;
       if (typeof v === 'bigint') out[k] = Number(v);
       else if (
         typeof v === 'string' &&

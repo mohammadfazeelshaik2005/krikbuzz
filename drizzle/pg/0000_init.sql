@@ -73,3 +73,15 @@ CREATE TABLE IF NOT EXISTS ai_conversations (
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS ai_conv_session_created ON ai_conversations(session_id, created_at, id);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS commentary_jobs (
+  seq INTEGER PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'done', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  next_retry_at BIGINT NOT NULL DEFAULT 0,
+  provider TEXT,
+  updated_at BIGINT NOT NULL
+);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS commentary_jobs_due ON commentary_jobs(status, next_retry_at, seq);
