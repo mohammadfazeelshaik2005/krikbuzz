@@ -59,7 +59,7 @@ function ballCommentarySafe(text,ball){
  return found.every(n=>allowed.has(n));
 }
 const UNRELATED_REPLY="I'm Krikbuzz AI, focused on cricket and this live simulated match. Ask me about the score, top batters, bowlers, match analysis, or general cricket rules and players!";
-const NO_KEY_HELP="I can answer live match questions (score, top 5 batsmen, best bowler, partnership, last over, match analysis) and common cricket rules/players right now. For open-ended questions, configure `LLM_API_KEY` in the server `.env` file.";
+const NO_KEY_HELP="I can answer live match questions (score, top 5 batsmen, best bowler, partnership, last over, match analysis) and common cricket rules and players right now. Expanded AI responses are temporarily unavailable.";
 const sseChunk=(event,data)=>enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
 export function createService(db,env={},broadcast=()=>{},defer=p=>p.catch(()=>{}),redis=null){
@@ -432,7 +432,15 @@ export function createService(db,env={},broadcast=()=>{},defer=p=>p.catch(()=>{}
  function integer(v,min=0){const n=Number(v);if(!Number.isSafeInteger(n)||n<min)fail(400,'Invalid numeric parameter.');return n}
  async function api(req){try{const url=new URL(req.url),p=url.pathname,m=req.method;
  if(m==='GET'&&p==='/api/health')return json({status:'ok'});
- if(m==='GET'&&p==='/api/ai/status')return json({...ai.getMetrics(),database:db.dialect||'sqlite',redis:redisStore.getStats()});
+ const configuredEnv={
+  DATABASE_URL:Boolean(String(env.DATABASE_URL??'').trim()&&!/^your_/i.test(String(env.DATABASE_URL??'').trim())),
+  UPSTASH_REDIS_REST_URL:Boolean(String(env.UPSTASH_REDIS_REST_URL??'').trim()&&!/^your_/i.test(String(env.UPSTASH_REDIS_REST_URL??'').trim())),
+  UPSTASH_REDIS_REST_TOKEN:Boolean(String(env.UPSTASH_REDIS_REST_TOKEN??'').trim()&&!/^your_/i.test(String(env.UPSTASH_REDIS_REST_TOKEN??'').trim())),
+  ADMIN_BOOTSTRAP:Boolean(String(env.ADMIN_EMAIL??'').trim()&&String(env.ADMIN_PASSWORD??'').trim().length>=8),
+  LLM_API_KEY:Boolean(String(env.LLM_API_KEY??'').trim()&&!/^your_/i.test(String(env.LLM_API_KEY??'').trim())),
+  FALLBACK_LLM_API_KEY:Boolean(String(env.FALLBACK_LLM_API_KEY??'').trim()&&!/^your_/i.test(String(env.FALLBACK_LLM_API_KEY??'').trim()))
+ };
+ if(m==='GET'&&p==='/api/ai/status')return json({...ai.getMetrics(),database:db.dialect||'sqlite',redis:redisStore.getStats(),configuredEnv});
  const match=p.match(/^\/api\/matches\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
  if(match&&match[1]==='demo'&&match[2]==='ask'&&match[3]==='history'){
   const sid=String(url.searchParams.get('sessionId')||'').trim();

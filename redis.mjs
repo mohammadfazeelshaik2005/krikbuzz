@@ -1,7 +1,9 @@
 // Upstash Redis REST adapter (Node.js + Cloudflare Worker compatible) with graceful in-memory fallback.
 export function createRedisStore(env={}){
- const url=String(env.UPSTASH_REDIS_REST_URL||'').trim().replace(/\/+$/,'');
- const token=String(env.UPSTASH_REDIS_REST_TOKEN||'').trim();
+ const rawUrl=String(env.UPSTASH_REDIS_REST_URL||'').trim().replace(/\/+$/,'');
+ const rawToken=String(env.UPSTASH_REDIS_REST_TOKEN||'').trim();
+ const url=(!rawUrl||/^your_/i.test(rawUrl))?'':rawUrl;
+ const token=(!rawToken||/^your_/i.test(rawToken))?'':rawToken;
  const enabled=Boolean(url&&token);
  const mem=new Map();
  let hits=0,misses=0,errors=0;

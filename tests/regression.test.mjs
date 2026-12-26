@@ -670,6 +670,30 @@ test('all 12 chatbot prompts work with quota exhaustion, Redis down, and empty m
  }
 });
 
+test('no-credentials response hides .env instructions, ignores placeholders, and exposes boolean configuredEnv',async()=>{
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:'your_gemini_api_key',FALLBACK_LLM_API_KEY:'   ',UPSTASH_REDIS_REST_URL:'your_redis_url',UPSTASH_REDIS_REST_TOKEN:'your_redis_token'});
+ try{
+  await svc.initialize();
+  const r=await svc.askMatch('Tell me a quirky story from 1983 cricket history');
+  assert.equal(r.answer.includes('.env'),false,'Must not expose .env instructions to end users');
+  assert.equal(r.answer.includes('LLM_API_KEY'),false,'Must not expose env var names to end users');
+  const status=await (await svc.api(new Request('http://localhost/api/ai/status'))).json();
+  assert.equal(status.configuredEnv.LLM_API_KEY,false);
+  assert.equal(status.configuredEnv.FALLBACK_LLM_API_KEY,false);
+  assert.equal(status.configuredEnv.UPSTASH_REDIS_REST_URL,false);
+  assert.equal(status.redis.mode,'memory');
+  // Setting only FALLBACK_LLM_API_KEY (gsk_...) infers Groq base URL and model automatically
+  const svcGroqOnly=createService(db,{FALLBACK_LLM_API_KEY:'gsk_'+'FAKE_ONLY_FOR_CONFIG_TEST'});
+  const st2=await (await svcGroqOnly.api(new Request('http://localhost/api/ai/status'))).json();
+  assert.equal(st2.providers.length,1);
+  assert.equal(st2.providers[0].host,'api.groq.com');
+  assert.equal(st2.providers[0].model,'openai/gpt-oss-20b');
+ }finally{
+  db.sqlite.close();
+ }
+});
+
 test('worker entry build never advances clock on /ask',async()=>{
  const build=spawn(process.execPath,['scripts/build.mjs'],{stdio:'inherit'});
  const [code]=await once(build,'exit');

@@ -29,13 +29,24 @@ export function parseRetryAfterMs(headerVal){
  if(Number.isFinite(ts))return Math.min(10000,Math.max(0,ts-Date.now()));
  return 0;
 }
+const cleanEnv=v=>{const s=String(v??'').trim();return (!s||/^your_/i.test(s))?'':s};
+function inferDefaultBaseUrl(key,fallback){
+ if(key.startsWith('gsk_'))return 'https://api.groq.com/openai/v1';
+ if(key.startsWith('AIza')||key.startsWith('AQ.'))return 'https://generativelanguage.googleapis.com/v1beta/openai';
+ return fallback;
+}
+function inferDefaultModel(url,fallback){
+ if(/generativelanguage\.googleapis\.com/i.test(url))return 'gemini-3.5-flash-lite';
+ if(/api\.groq\.com/i.test(url))return 'openai/gpt-oss-20b';
+ return fallback;
+}
 export function classifyProviderHttpError(status,detail,url){
  const suffix=detail?' '+detail:'';
  switch(status){
   case 400:return {errorType:'bad_request',status:400,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider rejected the request (HTTP 400).'+suffix};
-  case 401:return {errorType:'auth',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider authentication failed (HTTP 401). Check LLM_API_KEY and LLM_BASE_URL on the server.'+suffix};
+  case 401:return {errorType:'auth',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider authentication failed (HTTP 401). Please verify server AI credentials.'+suffix};
   case 403:return {errorType:'forbidden',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider denied access (HTTP 403). Check API key permissions and model access.'+suffix};
-  case 404:return {errorType:'not_found',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned HTTP 404 (endpoint or model not found for '+url+').'+suffix};
+  case 404:return {errorType:'invalid_model',status:502,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI provider returned HTTP 404 (invalid endpoint or unavailable model for '+url+').'+suffix};
   case 429:{
    const daily=isDailyQuotaError(429,detail);
    return {errorType:daily?'daily_quota':'quota',status:429,dailyQuota:daily,retryable:!daily,fallbackEligible:true,message:(daily?'AI provider daily quota or billing limit exceeded (HTTP 429).':'AI provider rate limit exceeded (HTTP 429). Please try again shortly.')+suffix};
@@ -61,21 +72,31 @@ export function createAiManager(env={},redis=null){
  const cacheMaxEntries=150;
 
  const providers=[];
- if(env.LLM_API_KEY){
+ const primaryKey=cleanEnv(env.LLM_API_KEY);
+ if(primaryKey){
+  const primaryBase=cleanEnv(env.LLM_BASE_URL)||inferDefaultBaseUrl(primaryKey,'https://api.groq.com/openai/v1');
+  const primaryUrl=normalizeChatCompletionsUrl(primaryBase);
+  const primaryModel=cleanEnv(env.LLM_MODEL)||inferDefaultModel(primaryUrl,'llama-3.3-70b-versatile');
   providers.push({
    name:'primary',
-   key:env.LLM_API_KEY,
-   url:normalizeChatCompletionsUrl(env.LLM_BASE_URL),
-   model:env.LLM_MODEL||'llama-3.3-70b-versatile',
+   key:primaryKey,
+   url:primaryUrl,
+   host:(()=>{try{return new URL(primaryUrl).hostname}catch{return 'invalid-url'}})(),
+   model:primaryModel,
    failures:0,openUntil:0,quotaExhausted:false
   });
  }
- if(env.FALLBACK_LLM_API_KEY&&env.FALLBACK_LLM_BASE_URL){
+ const fallbackKey=cleanEnv(env.FALLBACK_LLM_API_KEY);
+ if(fallbackKey){
+  const fallbackBase=cleanEnv(env.FALLBACK_LLM_BASE_URL)||inferDefaultBaseUrl(fallbackKey,'https://api.groq.com/openai/v1');
+  const fallbackUrl=normalizeChatCompletionsUrl(fallbackBase);
+  const fallbackModel=cleanEnv(env.FALLBACK_LLM_MODEL)||inferDefaultModel(fallbackUrl,'openai/gpt-oss-20b');
   providers.push({
    name:'secondary',
-   key:env.FALLBACK_LLM_API_KEY,
-   url:normalizeChatCompletionsUrl(env.FALLBACK_LLM_BASE_URL),
-   model:env.FALLBACK_LLM_MODEL||env.LLM_MODEL||'llama-3.3-70b-versatile',
+   key:fallbackKey,
+   url:fallbackUrl,
+   host:(()=>{try{return new URL(fallbackUrl).hostname}catch{return 'invalid-url'}})(),
+   model:fallbackModel,
    failures:0,openUntil:0,quotaExhausted:false
   });
  }
@@ -256,7 +277,7 @@ export function createAiManager(env={},redis=null){
  }
 
  async function request({feature='other',priority='high',system,input,maxTokens=64,timeoutMs=4500,stream=false,onDelta=null,dedupeKey=null,retries=null}){
-  if(!providers.length)return {ok:false,content:null,errorType:'missing_key',status:0,dailyQuota:false,retryable:false,fallbackEligible:false,message:'LLM_API_KEY is not configured.'};
+  if(!providers.length)return {ok:false,content:null,errorType:'missing_credentials',status:503,dailyQuota:false,retryable:false,fallbackEligible:false,message:'AI assistant is temporarily unavailable (provider credentials not configured on server).'};
   if(dedupeKey&&inflight.has(dedupeKey)){stats.dedupHits++;return inflight.get(dedupeKey)}
   const feat=stats.requestsByFeature[feature]!==undefined?feature:'other';
   stats.requestsByFeature[feat]++;
@@ -364,6 +385,7 @@ export function createAiManager(env={},redis=null){
    },
    providers:providers.map(p=>({
     name:p.name,
+    host:p.host,
     model:p.model,
     circuitOpen:providerOpen(p),
     quotaExhausted:p.quotaExhausted,
