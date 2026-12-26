@@ -9,6 +9,8 @@ import {once} from 'node:events';
 import net from 'node:net';
 import http from 'node:http';
 import {createService,normalizeChatCompletionsUrl,extractProviderError,classifyProviderHttpError} from '../service.mjs';
+import {createRedisStore} from '../redis.mjs';
+import * as pgSchema from '../db/schema.mjs';
 import {INSUFFICIENT_DATA,nextBall} from '../core.mjs';
 
 const schema=readFileSync(new URL('../drizzle/0000_init.sql',import.meta.url),'utf8');
@@ -559,6 +561,112 @@ test('multiple tabs receive identical scores; repeated reads do not create dupli
   child2.kill('SIGTERM');
   await once(child2,'exit').catch(()=>{});
   rmSync(dir,{recursive:true,force:true});
+ }
+});
+
+test('AI conversation persistence, restore, clear, Redis quota limits, and Drizzle PG schema',async()=>{
+ assert.ok(pgSchema.users&&pgSchema.sessions&&pgSchema.balls&&pgSchema.predictions&&pgSchema.chat&&pgSchema.aiConversations);
+ const db=makeDb();
+ const redis=createRedisStore({});
+ const svc=createService(db,{LLM_API_KEY:'',AI_CHAT_REQUESTS_PER_MINUTE:'30',AI_CHAT_DAILY_LIMIT:'500',AI_COMMENTARY_BATCH_SIZE:'6'},()=>{},p=>p.catch(()=>{}),redis);
+ try{
+  await svc.initialize();
+  const sid='test-session-123';
+  const r1=await (await svc.api(new Request('http://localhost/api/matches/demo/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:'What is the current score?',sessionId:sid})}))).json();
+  assert.equal(r1.category,'match');
+  const r2=await (await svc.api(new Request('http://localhost/api/matches/demo/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:'Who is Yuvraj Singh?',sessionId:sid})}))).json();
+  assert.equal(r2.category,'general');
+  await sleep(30);
+  const hist=await (await svc.api(new Request('http://localhost/api/matches/demo/ask/history?sessionId='+sid))).json();
+  assert.equal(hist.messages.length,4);
+  assert.equal(hist.messages[0].role,'user');
+  assert.equal(hist.messages[1].category,'match');
+  assert.equal(hist.messages[2].text,'Who is Yuvraj Singh?');
+  assert.equal(hist.messages[3].showSnapshot,false);
+  const status=await (await svc.api(new Request('http://localhost/api/ai/status'))).json();
+  assert.equal(status.chatLimits.requestsPerMinute,30);
+  assert.equal(status.chatLimits.dailyLimit,500);
+  assert.equal(status.redis.mode,'memory');
+  assert.equal(status.database,'sqlite');
+  await svc.api(new Request('http://localhost/api/matches/demo/ask/history?sessionId='+sid,{method:'DELETE'}));
+  const cleared=await (await svc.api(new Request('http://localhost/api/matches/demo/ask/history?sessionId='+sid))).json();
+  assert.equal(cleared.messages.length,0);
+
+  // Verify Upstash Redis REST adapter via mock server + distributed per-user RPM limit
+  const kv=new Map();
+  const mockRedis=http.createServer((req,res)=>{
+   let body='';
+   req.on('data',c=>body+=c);
+   req.on('end',()=>{
+    const payload=JSON.parse(body||'[]');
+    if(req.url==='/pipeline'){
+     const out=payload.map(cmd=>{
+      if(cmd[0]==='INCR'){const next=(Number(kv.get(cmd[1]))||0)+1;kv.set(cmd[1],String(next));return {result:next}}
+      return {result:1};
+     });
+     res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(out));return;
+    }
+    if(payload[0]==='GET'){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({result:kv.get(payload[1])??null}));return}
+    if(payload[0]==='SET'){kv.set(payload[1],payload[2]);res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({result:'OK'}));return}
+    if(payload[0]==='DEL'){kv.delete(payload[1]);res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({result:1}));return}
+    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({result:null}));
+   });
+  });
+  await new Promise(r=>mockRedis.listen(0,'127.0.0.1',r));
+  const upstash=createRedisStore({UPSTASH_REDIS_REST_URL:'http://127.0.0.1:'+mockRedis.address().port,UPSTASH_REDIS_REST_TOKEN:'mock-token'});
+  await upstash.setJson('kb:test',{ok:true},60);
+  assert.deepEqual(await upstash.getJson('kb:test'),{ok:true});
+  assert.equal(await upstash.incrWithTtl('kb:rl:u1',60),1);
+  assert.equal(await upstash.incrWithTtl('kb:rl:u1',60),2);
+  assert.equal(upstash.mode,'upstash');
+  mockRedis.close();
+ }finally{
+  db.sqlite.close();
+ }
+});
+
+test('all 12 chatbot prompts work with quota exhaustion, Redis down, and empty match DB',async()=>{
+ const db=makeDb();
+ // Simulate unreachable Upstash Redis + quota-exhausted Gemini endpoint
+ const badRedis=createRedisStore({UPSTASH_REDIS_REST_URL:'http://127.0.0.1:1',UPSTASH_REDIS_REST_TOKEN:'tok'});
+ const quotaServer=http.createServer((req,res)=>{req.resume();req.on('end',()=>{res.writeHead(429,{'Content-Type':'application/json'});res.end(JSON.stringify([{error:{code:429,message:'You exceeded your current quota'}}]))})});
+ await new Promise(r=>quotaServer.listen(0,'127.0.0.1',r));
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:'http://127.0.0.1:'+quotaServer.address().port,LLM_MODEL:'mock'},()=>{},p=>p.catch(()=>{}),badRedis);
+ try{
+  // First verify general/conversational work even with ZERO match data in DB!
+  const emptyGreet=await svc.askMatch('Hi');
+  assert.equal(emptyGreet.category,'general');
+  assert.match(emptyGreet.answer,/Krikbuzz AI/);
+  const emptyLbw=await svc.askMatch('Explain LBW');
+  assert.equal(emptyLbw.category,'general');
+  assert.match(emptyLbw.answer,/Leg Before Wicket/i);
+  const emptyScore=await svc.askMatch('What is the current score?');
+  assert.equal(emptyScore.answer,INSUFFICIENT_DATA);
+
+  // Now initialize live match data and test all 12 prompts
+  await svc.initialize();
+  const questions=[
+   ['Hi.',/Krikbuzz AI/],
+   ['Who is Yuvraj Singh?',/Yuvraj Singh/],
+   ['Who is Virat Kohli?',/Virat Kohli/],
+   ['What is the current score?',/\d+\/\d+/],
+   ['Who is the top scorer?',/runs? off/],
+   ['Show the top five batsmen.',/Top \d+ batters/],
+   ['Who has taken the most wickets?',/wicket/i],
+   ['What happened in the last over?',/Over \d+/],
+   ['Which team is likely to win?',/estimate|opinion/i],
+   ['Explain LBW.',/Leg Before Wicket/i],
+   ['What about the second-highest scorer?',/second-highest scorer/i],
+   ['Thank you.',/welcome/i]
+  ];
+  for(const [q,re] of questions){
+   const r=await svc.askMatch(q);
+   assert.notEqual(r.answer,INSUFFICIENT_DATA,`Unexpected insufficient data for: ${q}`);
+   assert.match(r.answer,re,`Failed match for: ${q} -> ${r.answer}`);
+  }
+ }finally{
+  db.sqlite.close();
+  quotaServer.close();
  }
 });
 

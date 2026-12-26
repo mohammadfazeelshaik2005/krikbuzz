@@ -19,3 +19,7 @@ CREATE INDEX IF NOT EXISTS predictions_innings_over ON predictions(innings,over_
 CREATE TABLE IF NOT EXISTS chat (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS chat_rate ON chat(user_id,created_at);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS ai_conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, user_id TEXT REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('user','assistant')), text TEXT NOT NULL, category TEXT, source_seq INTEGER, show_snapshot INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT, created_at INTEGER NOT NULL);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS ai_conv_session_created ON ai_conversations(session_id,created_at,id);

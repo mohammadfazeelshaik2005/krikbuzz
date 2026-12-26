@@ -46,16 +46,19 @@ export function classifyProviderHttpError(status,detail,url){
 const clampInt=(v,min,max,def)=>{const n=Number(v);return Number.isFinite(n)?Math.min(max,Math.max(min,Math.round(n))):def};
 const sleepMs=ms=>new Promise(r=>setTimeout(r,ms));
 
-export function createAiManager(env={}){
- const maxRpm=clampInt(env.AI_MAX_RPM,1,600,12);
- const maxConcurrency=clampInt(env.AI_MAX_CONCURRENCY,1,16,2);
- const maxQueueSize=clampInt(env.AI_MAX_QUEUE_SIZE,1,100,16);
+export function createAiManager(env={},redis=null){
+ const chatRpmLimit=clampInt(env.AI_CHAT_REQUESTS_PER_MINUTE,1,1000,30);
+ const chatDailyLimit=clampInt(env.AI_CHAT_DAILY_LIMIT,1,50000,500);
+ const maxRpm=clampInt(env.AI_MAX_RPM,1,1000,Math.max(chatRpmLimit,30));
+ const maxConcurrency=clampInt(env.AI_MAX_CONCURRENCY,1,16,3);
+ const maxQueueSize=clampInt(env.AI_MAX_QUEUE_SIZE,1,100,24);
  const circuitThreshold=clampInt(env.AI_CIRCUIT_THRESHOLD,1,20,3);
  const circuitCooldownMs=clampInt(env.AI_CIRCUIT_COOLDOWN_MS,5000,600000,60000);
  const quotaCooldownMs=clampInt(env.AI_QUOTA_COOLDOWN_MS,10000,3600000,300000);
  const maxRetries=clampInt(env.AI_MAX_RETRIES,0,3,1);
  const cacheTtlMs=clampInt(env.AI_CACHE_TTL_MS,5000,86400000,3600000);
- const cacheMaxEntries=100;
+ const cacheTtlSec=Math.max(5,Math.round(cacheTtlMs/1000));
+ const cacheMaxEntries=150;
 
  const providers=[];
  if(env.LLM_API_KEY){
@@ -282,23 +285,45 @@ export function createAiManager(env={}){
   return promise;
  }
 
- function getCachedGeneral(question){
-  const key=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
-  const hit=generalCache.get(key);
-  if(!hit)return null;
-  if(Date.now()>hit.expiresAt){generalCache.delete(key);return null}
-  stats.cacheHits++;
-  return hit.value;
+ async function getCachedGeneral(question){
+  const norm=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
+  if(!norm)return null;
+  const hit=generalCache.get(norm);
+  if(hit&&Date.now()<=hit.expiresAt){stats.cacheHits++;return hit.value}
+  if(hit)generalCache.delete(norm);
+  if(redis){
+   const rHit=await redis.getJson('kb:ai:gen:'+norm.slice(0,160));
+   if(rHit?.answer){
+    generalCache.set(norm,{value:rHit.answer,expiresAt:Date.now()+cacheTtlMs});
+    stats.cacheHits++;
+    return rHit.answer;
+   }
+  }
+  return null;
  }
- function setCachedGeneral(question,value){
-  const key=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
-  if(!key||!value)return;
+ async function setCachedGeneral(question,value){
+  const norm=String(question??'').trim().toLowerCase().replace(/\s+/g,' ');
+  if(!norm||!value)return;
   if(generalCache.size>=cacheMaxEntries){
    const oldest=generalCache.keys().next().value;
    if(oldest!==undefined)generalCache.delete(oldest);
   }
-  generalCache.set(key,{value,expiresAt:Date.now()+cacheTtlMs});
+  generalCache.set(norm,{value,expiresAt:Date.now()+cacheTtlMs});
   stats.cacheMisses++;
+  if(redis)await redis.setJson('kb:ai:gen:'+norm.slice(0,160),{answer:value},cacheTtlSec);
+ }
+ async function checkUserChatQuota(userKey){
+  if(!redis)return {allowed:true,rpmCount:0,dailyCount:0,chatRpmLimit,chatDailyLimit};
+  const minuteBucket=Math.floor(Date.now()/60000);
+  const dayBucket=new Date().toISOString().slice(0,10);
+  const safeUser=String(userKey||'anon').slice(0,64);
+  const [rpmCount,dailyCount]=await Promise.all([
+   redis.incrWithTtl(`kb:rl:ai:rpm:${safeUser}:${minuteBucket}`,65),
+   redis.incrWithTtl(`kb:rl:ai:day:${safeUser}:${dayBucket}`,86400)
+  ]);
+  if(rpmCount>chatRpmLimit)return {allowed:false,reason:'rpm',message:`Chatbot rate limit reached (${chatRpmLimit} questions per minute). Please wait a moment.`,rpmCount,dailyCount,chatRpmLimit,chatDailyLimit};
+  if(dailyCount>chatDailyLimit)return {allowed:false,reason:'daily',message:`Daily chatbot limit reached (${chatDailyLimit} questions per day).`,rpmCount,dailyCount,chatRpmLimit,chatDailyLimit};
+  return {allowed:true,rpmCount,dailyCount,chatRpmLimit,chatDailyLimit};
  }
  function noteCommentaryBatch(ballCount){stats.commentaryBatchesSent++;stats.commentaryPendingCount=Math.max(0,stats.commentaryPendingCount)}
  function setCommentaryPending(n){stats.commentaryPendingCount=n}
@@ -315,6 +340,7 @@ export function createAiManager(env={}){
    totalRequests:stats.totalRequests,
    requestsPerMinute:requestTimestamps.length,
    maxRpm,
+   chatLimits:{requestsPerMinute:chatRpmLimit,dailyLimit:chatDailyLimit},
    requestsByFeature:{...stats.requestsByFeature},
    succeeded:stats.succeeded,
    failed:stats.failed,
@@ -345,5 +371,5 @@ export function createAiManager(env={}){
    }))
   };
  }
- return {request,getCachedGeneral,setCachedGeneral,noteCommentaryBatch,setCommentaryPending,noteCommentaryResult,isAvailable,hasConfiguredProvider,getMetrics};
+ return {request,getCachedGeneral,setCachedGeneral,checkUserChatQuota,noteCommentaryBatch,setCommentaryPending,noteCommentaryResult,isAvailable,hasConfiguredProvider,getMetrics};
 }
