@@ -25,8 +25,8 @@ if(process.env.DATABASE_URL&&process.env.DB_FILE!==':memory:'){
  closeDb=async()=>sqlite.close();
 }
 const redis=createRedisStore(process.env);
-// Default to opt-in unless benchmarked for your container RAM (LOCAL_MODERATION_ENABLED=true).
-const localModerator=createLocalModerator({LOCAL_MODERATION_ENABLED:'false',...process.env});
+// Local Transformers.js toxicity moderation runs as the primary moderator on a dedicated worker thread.
+const localModerator=createLocalModerator(process.env);
 const clients=new Set();
 let simulatorTimer=null;
 function frame(data,opcode=1){const body=Buffer.isBuffer(data)?data:Buffer.from(data);let header;if(body.length<126)header=Buffer.from([0x80|opcode,body.length]);else if(body.length<65536){header=Buffer.alloc(4);header[0]=0x80|opcode;header[1]=126;header.writeUInt16BE(body.length,2)}else{header=Buffer.alloc(10);header[0]=0x80|opcode;header[1]=127;header.writeBigUInt64BE(BigInt(body.length),2)}return Buffer.concat([header,body])}
@@ -48,7 +48,7 @@ function logStartupDiagnostics(){
   port:server.address()?.port??(Number(process.env.PORT)||3000),
   database:{dialect:db.dialect,configured:Boolean(process.env.DATABASE_URL&&process.env.DB_FILE!==':memory:'),pooler:Boolean(db.info?.pooler),ssl:Boolean(db.info?.ssl)},
   redis:{mode:redis.mode,configured:redis.isEnabled()},
-  localModeration:{enabled:localModerator.enabled(),model:localModerator.getStats().model},
+  localModeration:{enabled:localModerator.enabled(),loaded:localModerator.getStats().loaded,model:localModerator.getStats().model,cacheDir:localModerator.getStats().cacheDir,useWorker:localModerator.getStats().useWorker},
   adminBootstrap:adminSet?'configured':'not_configured',
   ai:{
    mode:aiMetrics.providers.length?'llm':'grounded',
@@ -58,6 +58,15 @@ function logStartupDiagnostics(){
  }));
 }
 await service.initialize();startSimulator();
-server.listen(Number(process.env.PORT)||3000,'0.0.0.0',()=>{console.log('Krikbuzz Live listening on '+server.address().port+' (db:'+db.dialect+', redis:'+redis.mode+')');logStartupDiagnostics()});
+server.listen(Number(process.env.PORT)||3000,'0.0.0.0',()=>{
+ console.log('Krikbuzz Live listening on '+server.address().port+' (db:'+db.dialect+', redis:'+redis.mode+')');
+ logStartupDiagnostics();
+ if(localModerator.enabled()){
+  localModerator.warmup().then(ok=>{
+   const lm=localModerator.getStats();
+   console.log(JSON.stringify({event:ok?'local_moderation_ready':'local_moderation_unavailable',model:lm.model,loaded:lm.loaded,loadMs:lm.loadMs,workerActive:lm.workerActive,lastError:lm.lastError,processMemoryMb:lm.processMemoryMb}));
+  }).catch(()=>{});
+ }
+});
 const heartbeat=setInterval(()=>{for(const c of clients)if(!c.socket.destroyed)c.socket.write(frame(Buffer.from('ping'),9))},30000);
-function stop(){if(simulatorTimer){clearInterval(simulatorTimer);simulatorTimer=null}clearInterval(heartbeat);for(const c of clients)c.socket.destroy();server.close(async()=>{await closeDb().catch(()=>{});process.exit(0)})}process.on('SIGTERM',stop);process.on('SIGINT',stop);
+function stop(){if(simulatorTimer){clearInterval(simulatorTimer);simulatorTimer=null}clearInterval(heartbeat);for(const c of clients)c.socket.destroy();server.close(async()=>{await localModerator.close?.().catch(()=>{});await closeDb().catch(()=>{});process.exit(0)})}process.on('SIGTERM',stop);process.on('SIGINT',stop);

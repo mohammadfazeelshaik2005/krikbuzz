@@ -891,3 +891,138 @@ test('worker entry build never advances clock on /ask',async()=>{
  assert.equal(count,1);
  sqlite.close();
 });
+
+test('malformed local classifier score fails closed (never accepts unmoderated message)',async()=>{
+ const badLocal={
+  enabled:()=>true,
+  classify:async()=>({decision:'ALLOW',score:NaN,label:'toxic'}),
+  getStats:()=>({enabled:true,loaded:true,model:'bad-mock'})
+ };
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:''},()=>{},p=>p.catch(()=>{}),null,badLocal);
+ try{
+  await svc.initialize();
+  const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'badscore@test.local',password:'password123',name:'BadScore'})}))).json();
+  const res=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'Hello'})}));
+  assert.equal(res.status,503);
+  assert.equal((await svc.chats(0)).length,0);
+ }finally{
+  db.sqlite.close();
+ }
+});
+
+test('real local Transformers.js worker moderates chat with Gemini and Groq quota-exhausted (0 external calls)',async()=>{
+ let extCalls=0;
+ const quotaServer=http.createServer((req,res)=>{
+  req.resume();
+  req.on('end',()=>{
+   extCalls++;
+   res.writeHead(429,{'Content-Type':'application/json'});
+   res.end(JSON.stringify([{error:{code:429,message:'You exceeded your current quota, please check your plan and billing details.'}}]));
+  });
+ });
+ await new Promise(r=>quotaServer.listen(0,'127.0.0.1',r));
+ const deadUrl='http://127.0.0.1:'+quotaServer.address().port;
+ const port=await freePort();
+ const base='http://127.0.0.1:'+port;
+ const child=spawn(process.execPath,['server.mjs'],{
+  env:{
+   ...process.env,
+   PORT:String(port),
+   DB_FILE:':memory:',
+   DISABLE_SIMULATOR:'1',
+   LOCAL_MODERATION_ENABLED:'true',
+   LOCAL_MODERATION_ALLOW_DOWNLOAD:'false',
+   LOCAL_MODERATION_WORKER:'true',
+   TRANSFORMERS_CACHE:'data/hf-cache',
+   LLM_API_KEY:'mock-gemini-key',
+   LLM_BASE_URL:deadUrl,
+   LLM_MODEL:'mock-gemini',
+   FALLBACK_LLM_API_KEY:'mock-groq-key',
+   FALLBACK_LLM_BASE_URL:deadUrl,
+   FALLBACK_LLM_MODEL:'mock-groq'
+  },
+  stdio:['ignore','pipe','pipe']
+ });
+ let stdout='';
+ child.stdout.on('data',d=>{stdout+=d.toString()});
+ const sockets=[];
+ try{
+  await waitReady(base);
+  // Wait for background worker warmup to finish cleanly from local cache.
+  for(let i=0;i<100;i++){
+   const st=(await apiCall(base,'/ai/status')).data;
+   if(st.localModeration?.loaded)break;
+   await sleep(100);
+  }
+  const status=(await apiCall(base,'/ai/status')).data;
+  assert.equal(status.localModeration.enabled,true);
+  assert.equal(status.localModeration.loaded,true);
+  assert.equal(status.localModeration.workerActive,true);
+  assert.equal(status.localModeration.useWorker,true);
+  assert.match(stdout,/local_moderation_ready/);
+
+  // Connect two WebSocket tabs simultaneously.
+  for(let i=0;i<2;i++){
+   const ws=new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=0`);
+   const chatEvents=[];
+   ws.addEventListener('message',e=>{const d=JSON.parse(e.data);if(d.type==='chat')chatEvents.push(d.message)});
+   await new Promise((r,j)=>{ws.addEventListener('open',r,{once:true});ws.addEventListener('error',j,{once:true})});
+   sockets.push({ws,chatEvents});
+  }
+
+  // Create two distinct fan users.
+  const u1=(await apiCall(base,'/auth/signup',{email:'fan1@local.test',password:'password123',name:'Fan One'})).data;
+  const u2=(await apiCall(base,'/auth/signup',{email:'fan2@local.test',password:'password123',name:'Fan Two'})).data;
+
+  // All 5 harmless messages from user 1 succeed with ZERO external AI calls.
+  const harmless=['Hi','Hlo','Hello everyone','What a great shot!','India will win this match'];
+  for(let i=0;i<harmless.length;i++){
+   const r=await apiCall(base,'/matches/demo/chat',{text:harmless[i],clientMessageId:'cm-ok-'+i},u1.token);
+   assert.equal(r.status,201,`Expected 201 for "${harmless[i]}", got ${r.status}: ${JSON.stringify(r.data)}`);
+  }
+  // 6th message within 10s hits the mandatory 5-per-10s rate limit (HTTP 429).
+  const sixth=await apiCall(base,'/matches/demo/chat',{text:'Nice bowling'},u1.token);
+  assert.equal(sixth.status,429);
+
+  // Retry of an accepted message with same clientMessageId does NOT duplicate.
+  const retry=await apiCall(base,'/matches/demo/chat',{text:'Hi',clientMessageId:'cm-ok-0'},u1.token);
+  assert.equal(retry.status,200);
+  assert.equal(retry.data.deduplicated,true);
+
+  // Abusive and threatening messages from user 2 are rejected with HTTP 422 and 0 external calls.
+  const abusive=['You are a fucking idiot','I will find you and hurt you','You are trash, quit cricket'];
+  for(const bad of abusive){
+   const r=await apiCall(base,'/matches/demo/chat',{text:bad},u2.token);
+   assert.equal(r.status,422,`Expected 422 for "${bad}", got ${r.status}`);
+  }
+  // Concurrent harmless messages from user 2 succeed cleanly alongside rejection checks.
+  const u2Ok=await Promise.all([
+   apiCall(base,'/matches/demo/chat',{text:'Great cricket today!'},u2.token),
+   apiCall(base,'/matches/demo/chat',{text:'Nice over'},u2.token)
+  ]);
+  for(const r of u2Ok)assert.equal(r.status,201);
+
+  await sleep(150);
+  assert.equal(extCalls,0,'Expected ZERO Gemini/Groq API calls when local model decides');
+
+  // Verify both tabs received all 7 accepted messages in exact order and zero abusive messages.
+  const persisted=(await apiCall(base,'/matches/demo/chat?since=0')).data.messages;
+  assert.equal(persisted.length,7);
+  for(const s of sockets){
+   assert.equal(s.chatEvents.length,7);
+   for(let i=0;i<7;i++){
+    assert.equal(s.chatEvents[i].id,persisted[i].id);
+    assert.equal(s.chatEvents[i].text,persisted[i].text);
+   }
+  }
+  const afterStats=(await apiCall(base,'/ai/status')).data.localModeration;
+  assert.ok(afterStats.allowed>=6);
+  assert.ok(afterStats.blocked>=1);
+ }finally{
+  for(const s of sockets)try{s.ws.close()}catch{}
+  child.kill('SIGTERM');
+  await once(child,'exit').catch(()=>{});
+  quotaServer.close();
+ }
+});

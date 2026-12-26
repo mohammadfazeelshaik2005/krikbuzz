@@ -537,17 +537,20 @@ export function createService(db,env={},broadcast=()=>{},defer=p=>p.catch(()=>{}
     const modBucket=Math.floor(now/10000);
     const attempts=await redisStore.incrWithTtl('kb:rl:chat:mod:'+u.id+':'+modBucket,15);
     if(attempts>8)fail(429,"You're sending messages too quickly. Please wait a few seconds.");
-    // Step 1: Try local Transformers.js toxicity classifier first (0 external API quota).
+    // Step 1: Try local Transformers.js toxicity classifier first (0 external API quota, independent of external circuit breakers).
     let decided=false;
     if(localModerator?.enabled()){
      const localRes=await localModerator.classify(message);
-     if(localRes.decision==='BLOCK'){
+     const validScore=localRes?.score===undefined||(Number.isFinite(localRes.score)&&localRes.score>=0&&localRes.score<=1);
+     if(validScore&&localRes?.decision==='BLOCK'){
       defer(redisStore.setJson('kb:mod:block:'+modHash,{blocked:true},300));
       fail(422,'Your message violates our community guidelines.');
      }
-     if(localRes.decision==='ALLOW'){
+     if(validScore&&localRes?.decision==='ALLOW'){
       defer(redisStore.setJson('kb:mod:allow:'+modHash,{allowed:true},300));
       decided=true;
+     }else if(!validScore||localRes?.decision==='UNAVAILABLE'){
+      console.error(JSON.stringify({event:'chat_local_moderation_unavailable',reason:redactSecrets(localRes?.reason||(!validScore?'invalid_score':'unavailable')).slice(0,180)}));
      }
     }
     // Step 2: Escalate uncertain/unavailable classifications to external AI moderation.
