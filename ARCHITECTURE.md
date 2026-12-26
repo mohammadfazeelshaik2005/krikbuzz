@@ -55,7 +55,7 @@ flowchart TB
 | Cache / Rate Limits | Upstash Redis REST (`UPSTASH_REDIS_REST_*`) or in-memory TTL store | Upstash Redis REST or isolate memory fallback |
 | Realtime fanout | In-process WebSocket hub pushing immediately after SQL insert | WebSocket polling D1 every 250 ms (`pump()`) |
 | Ball simulation | Nonstop `setInterval` (default `3000 ms`) even with zero clients | Clock-driven (`advanceClock()`) on WS pump and match feed GETs only (never on `/ask*`, `/ai/status`, `/chat`, `/predictions`, `/leaderboard`) |
-| Best suited for | Always-on evaluation, strict 3s cadence, low-latency push | Serverless preview hosting |
+| Best suited for | **Primary production host (Railway Dockerfile)** — always-on 3s cadence, low-latency push | Serverless preview hosting only (no nonstop timer, 250 ms D1 polling, no `wrangler.toml`) |
 
 ## 2. WebSocket Replay & Live Broadcast Flow
 

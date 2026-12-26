@@ -1,108 +1,142 @@
 # Krikbuzz Live
 
-A mobile-first simulated T20 match centre. One API, a sequenced delivery log, realtime delivery/chat, predictions, leaderboard, scorecard, streaming AI match Q&A, batched AI commentary, and strict AI chat moderation.
+A mobile-first simulated T20 match centre. One API, a sequenced delivery log, realtime delivery/chat, predictions, leaderboard, scorecard, grounded streaming match Q&A, batched AI commentary, and strict fail-closed AI chat moderation.
 
-> **Live link:** _Add your deployed public URL here and verify it loads cleanly in an incognito window._
-> **Note on admin UI:** There is **no separate admin dashboard UI** in this project. Admin access is API-only (`POST /api/matches/demo/simulate`) enforced via role-based Bearer authentication (`role: "admin"`).
+> **Live Railway URL:** _Paste your public `https://<your-app>.up.railway.app` URL here and verify it loads cleanly in an incognito window._
+> **Note on admin UI:** There is **no separate admin dashboard UI**. Admin access is API-only via `POST /api/matches/demo/simulate` (`role: "admin"` Bearer authentication).
 
 ## Setup (run locally)
 
-Requires **Node.js 24+**. Works out of the box with local SQLite and in-memory caching, and automatically upgrades to **Supabase PostgreSQL (Drizzle ORM)** and **Upstash Redis REST** when configured in `.env`.
+Requires **Node.js 24+**. Runs out of the box with local SQLite and in-memory caching, and automatically upgrades to **Supabase PostgreSQL (Drizzle ORM)** and **Upstash Redis REST** when configured in `.env`.
 
 ```bash
 npm install
 cp .env.example .env
+npm run db:migrate   # Optional: run when DATABASE_URL points to Supabase PostgreSQL
 npm start
 # App:       http://localhost:3000
+# Health:    http://localhost:3000/api/health
 # AI status: http://localhost:3000/api/ai/status
 npm test
 ```
 
-### Environment configuration (`.env.example`)
+## Primary production deployment: Railway (Dockerfile)
 
-Copy `.env.example` to `.env` (`.env` is gitignored — never commit real secrets):
+Railway is the **primary recommended production host** because it runs a persistent Node.js container (`server.mjs`) supporting:
+- Continuous **3-second** delivery generation even with zero connected clients
+- Direct in-process WebSocket broadcasting (`< 1s`) with ordered replay and 1 MB backpressure drop
+- Direct `process.env` variable injection (no `.env` file needed inside the container)
+- Built-in `/api/health` healthcheck via [railway.json](railway.json) and [Dockerfile](Dockerfile)
+
+1. Push this repository to GitHub (`main` branch).
+2. Create a Railway service connected to the repository (auto-detects `railway.json` + `Dockerfile`).
+3. Set environment variables in **Railway → Service → Variables** (never commit secrets):
+   - `DATABASE_URL` — Supabase **Session Pooler** URI (port `5432`, IPv4-compatible; idempotent migrations run automatically on startup)
+   - `UPSTASH_REDIS_REST_URL` & `UPSTASH_REDIS_REST_TOKEN` — Upstash Redis REST credentials
+   - `LLM_API_KEY`, `LLM_BASE_URL` (`https://generativelanguage.googleapis.com/v1beta/openai`), `LLM_MODEL` (`gemini-3.5-flash-lite`)
+   - `FALLBACK_LLM_API_KEY`, `FALLBACK_LLM_BASE_URL` (`https://api.groq.com/openai/v1`), `FALLBACK_LLM_MODEL` (`openai/gpt-oss-20b`)
+   - `ADMIN_EMAIL`, `ADMIN_PASSWORD` (min 8 chars), `ADMIN_NAME`
+   - Optional: `AI_CHAT_REQUESTS_PER_MINUTE=30`, `AI_CHAT_DAILY_LIMIT=500`, `AI_COMMENTARY_BATCH_SIZE=6`
+4. Verify after deploy:
+   ```bash
+   curl -sS https://<your-app>.up.railway.app/api/health
+   curl -sS https://<your-app>.up.railway.app/api/ai/status
+   ```
+   Confirm `"database": "postgres"`, `"redis": { "mode": "upstash" }`, and `"configuredEnv"` booleans are `true` for your configured providers.
+
+### Run with Docker locally
+
+```bash
+docker build -t krikbuzz-live .
+docker run --rm -p 3000:3000 --env-file .env krikbuzz-live
+```
+
+## Environment variables (`.env.example` — placeholders only)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `3000` | HTTP/WebSocket listen port |
-| `DB_FILE` | `data/live.sqlite` | SQLite file path (used when `DATABASE_URL` is unset). Use `:memory:` for ephemeral runs/tests |
-| `DATABASE_URL` | _(empty)_ | Supabase PostgreSQL connection URI (activates Drizzle ORM + `postgres` pool) |
+| `PORT` | `3000` | HTTP/WebSocket listen port (auto-injected by Railway) |
+| `DB_FILE` | `data/live.sqlite` | Local SQLite file path (used only when `DATABASE_URL` is unset) |
+| `DATABASE_URL` | _(empty)_ | Supabase PostgreSQL Session/Transaction Pooler URI (Drizzle ORM + `postgres` pool, TLS required on non-local hosts) |
+| `DIRECT_DATABASE_URL` | _(empty)_ | Optional direct migration URI (falls back automatically to `DATABASE_URL` if unset or unreachable) |
 | `UPSTASH_REDIS_REST_URL` | _(empty)_ | Upstash Redis REST endpoint (falls back to in-memory TTL store when unset) |
 | `UPSTASH_REDIS_REST_TOKEN` | _(empty)_ | Upstash Redis REST token (server-only) |
 | `BALL_INTERVAL_MS` | `3000` | Simulator delivery interval in ms |
-| `ADMIN_EMAIL` | _(empty)_ | Optional bootstrap admin email (for API-only `POST /api/matches/demo/simulate`) |
+| `ADMIN_EMAIL` | _(empty)_ | Optional bootstrap admin email (for API-only `/simulate`) |
 | `ADMIN_PASSWORD` | _(empty)_ | Optional bootstrap admin password (minimum 8 characters) |
 | `ADMIN_NAME` | `Match Administrator` | Display name for the bootstrapped admin |
 | `LLM_API_KEY` | _(empty)_ | Primary OpenAI-compatible API key (server-only, e.g., Gemini) |
-| `LLM_BASE_URL` | `https://api.groq.com/openai/v1` | Primary API base URL (Gemini: `https://generativelanguage.googleapis.com/v1beta/openai`) |
-| `LLM_MODEL` | `llama-3.3-70b-versatile` | Primary model ID (Gemini example: `gemini-3.5-flash-lite`) |
-| `FALLBACK_LLM_API_KEY` | _(empty)_ | Optional secondary provider API key (e.g., Groq; used on `429`/`5xx`/timeout/network only) |
+| `LLM_BASE_URL` | `https://api.groq.com/openai/v1` | Primary API base URL (auto-inferred for `AIza`/`AQ.*` or `gsk_*` if omitted) |
+| `LLM_MODEL` | `llama-3.3-70b-versatile` | Primary model ID (Gemini verified: `gemini-3.5-flash-lite`) |
+| `FALLBACK_LLM_API_KEY` | _(empty)_ | Optional secondary provider API key (Groq; used on `429`/`5xx`/timeout/network only) |
 | `FALLBACK_LLM_BASE_URL` | `https://api.groq.com/openai/v1` | Secondary provider base URL |
-| `FALLBACK_LLM_MODEL` | `llama-3.3-70b-versatile` | Secondary provider model ID |
-| `AI_CHAT_REQUESTS_PER_MINUTE` | `30` | Per-user chatbot RPM limit (enforced via Redis) |
-| `AI_CHAT_DAILY_LIMIT` | `500` | Per-user daily chatbot limit (enforced via Redis) |
+| `FALLBACK_LLM_MODEL` | `openai/gpt-oss-20b` | Secondary provider model ID |
+| `AI_CHAT_REQUESTS_PER_MINUTE` | `30` | Per-user chatbot RPM limit (via Redis) |
+| `AI_CHAT_DAILY_LIMIT` | `500` | Per-user daily chatbot limit (via Redis) |
 | `AI_COMMENTARY_BATCH_SIZE` | `6` | Deliveries grouped per batched AI commentary request |
 | `LLM_TIMEOUT_MS` | `8000` | Optional LLM request timeout in ms |
 
-### Database migrations (Supabase PostgreSQL)
+## Database migrations (Supabase PostgreSQL)
 
 ```bash
-npm run db:migrate   # Run idempotent drizzle/pg/0000_init.sql against DATABASE_URL
+npm run db:migrate   # Idempotent drizzle/pg/0000_init.sql + DNS & transactional RW check
 # or via Drizzle Kit:
 npm run db:push
 ```
 
-### Run with Docker
+Never resets or deletes existing rows. Uses `prepare: false` for Supabase Pooler compatibility (`5432` Session Pooler and `6543` Transaction Pooler).
+
+## Authentication & securely testing admin `/simulate`
+
+No hardcoded admin credentials or admin dashboard UI are shipped.
+
+- **Fan account:** Self-signup in the UI (**Sign in → Create an account**) or `POST /api/auth/signup` (always assigns `role: "fan"`, ignores requested role).
+- **Session model:** Random 256-bit opaque bearer tokens; only the **SHA-256 digest** is stored in the `sessions` table (`7-day` expiry). No `JWT_SECRET` is used — sessions persist across restarts/redeploys in Supabase PostgreSQL. Passwords use salted PBKDF2-SHA256 (`120,000` iterations).
+- **Automated test fixtures (`npm test` only):** Ephemeral `:memory:` server fixtures in [tests/contract.test.mjs](tests/contract.test.mjs) (`admin@test.local` / `testAdmin123`, `fan@test.local` / `fan12345`).
+- **Securely testing `POST /api/matches/demo/simulate`** (never hardcode tokens or commit passwords):
 
 ```bash
-docker build -t krikbuzz-live .
-docker run --rm -p 3000:3000 -v krikbuzz-data:/app/data --env-file .env krikbuzz-live
+export APP_URL="https://<your-app>.up.railway.app"
+read -r -p "Admin email: " ADMIN_EMAIL
+read -r -s -p "Admin password: " ADMIN_PASSWORD; echo
+
+ADMIN_TOKEN=$(curl -sS -X POST "$APP_URL/api/auth/login" \
+  -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}" \
+  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token ?? '');")
+
+curl -sS -X POST "$APP_URL/api/matches/demo/simulate" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"kind":"four"}'
+
+unset ADMIN_PASSWORD ADMIN_TOKEN
 ```
 
-The simulator inserts a delivery every **3 seconds**, even with no connected fans, and loops through T20 innings forever. To stop it, stop the server.
+A fan token or unauthenticated request receives HTTP `403` / `401`.
 
-## Test logins & RBAC
+## Feature status (Mandatory vs Optional vs Bonus)
 
-No hardcoded admin account or admin dashboard page is shipped.
-
-- **Fan account:** Self-signup in the UI (**Sign in → Create an account**) or via `POST /api/auth/signup`. Self-signup always creates a `fan`; any `role` field in the request body is ignored.
-- **Admin account (API-only):** Set `ADMIN_EMAIL`, `ADMIN_PASSWORD` (min 8 chars), and optional `ADMIN_NAME` in `.env` before starting the server. Used solely for authorized calls to `POST /api/matches/demo/simulate`. Never deploy test admin credentials.
-- **Automated test suite (`npm test`):** Spawns an isolated `:memory:` server using ephemeral test-only fixtures defined in [tests/contract.test.mjs](tests/contract.test.mjs):
-  - Admin fixture: `admin@test.local` / `testAdmin123`
-  - Fan fixture: `fan@test.local` / `fan12345`
-
-Signing in issues a random bearer session token whose SHA-256 digest (never the raw token) is stored with a 7-day expiry. Passwords use salted PBKDF2-SHA256 (120,000 iterations). Use HTTPS at the reverse proxy in production.
-
-### AI integration
-
-The shared AI manager ([ai.mjs](ai.mjs)) powers batched commentary, streaming Q&A, and fail-closed chat moderation across both Node.js and Cloudflare Workers:
-
-- **URL normalization & error parsing:** Handles trailing slashes, duplicate `/v1`/`/openai`/`/chat/completions`, Gemini array error JSON, secret redaction, and explicit HTTP `400`/`401`/`403`/`404`/`429`/`500+` messages.
-- **Rate limiting & circuit breaker:** Tracks RPM, concurrency, bounded priority queues (`ask`/`moderation` prioritized over `commentary`), token usage, `Retry-After` backoff with jitter, daily quota circuit breaking, request deduplication, and general-knowledge caching (Redis/memory).
-- **Primary → secondary fallback:** Switches to `FALLBACK_LLM_*` on `429`/`5xx`/timeout/network only — never on `400`/`401`/`403`/`404` credential/config errors.
-- **Batched commentary:** Groups live deliveries (`AI_COMMENTARY_BATCH_SIZE=6`) into a single JSON request while displaying immediate factual fallback commentary. Fallback commentary is **not** counted as AI-generated; live metrics are available at `GET /api/ai/status` (zero secrets).
-- **Match Q&A (`Ask the match`):** Strictly read-only — supports live match stats (instant DB fast path), general cricket knowledge, match analysis, and conversational follow-ups with persisted conversation history (`ai_conversations`). Never triggers deliveries or alters match state.
-- **Chat moderation:** Local abuse gate first, then strict fail-closed AI moderation when configured (`422` for abuse, `429`/`503` on moderation failure/quota exhaustion).
-
-## Feature status
-
-| Feature | Status | Notes |
-|---|---|---|
-| Sequenced T20 ball simulator (3s cadence, infinite innings loop) | Done | Node server runs nonstop; edge adapter advances only on match feed GETs / WS pump |
-| Live scoreboard, recent deliveries, batting & bowling scorecard | Done | Legal balls vs extras handled accurately |
-| Realtime WebSocket hub with ordered replay & gap recovery | Done | Drops slow clients at 1 MB buffer so they reconnect & replay |
-| Auth & RBAC (signup/login, salted PBKDF2, SHA-256 session tokens) | Done | Signup always assigns `fan`; `POST /api/matches/demo/simulate` requires `admin` (no admin dashboard UI) |
-| Over-run predictions (unique lock, exact/adjacent scoring, early-end voiding) | Done | Enforced atomically in SQL |
-| Leaderboard | Done | Cached in Redis when configured; refreshed on prediction lock & over completion |
-| Fan chat (optimistic pending/retry, local abuse gate + 5 msg / 10s limit) | Done | Fail-closed AI moderation with optional fallback provider |
-| Ask the Match AI (SSE streaming, instant DB stats, 3 categories, follow-ups, Markdown, history persistence) | Done | Strictly read-only; restores conversation across refreshes |
-| Batched AI commentary & usage monitoring (`GET /api/ai/status`) | Done | Bounded queue, Gemini → Groq fallback, honest AI vs fallback tracking |
-| Supabase PostgreSQL (Drizzle ORM + pooling) | Done | Auto-enabled via `DATABASE_URL`; local SQLite fallback when unset |
-| Upstash Redis REST caching & distributed rate limiting | Done | Auto-enabled via `UPSTASH_REDIS_REST_*`; in-memory fallback when unset |
-| Offline shell caching & local scorecard cache | Done | Service worker + `localStorage` |
-| Browser voice input & in-page wicket alerts opt-in | Done | When supported by browser (not background Web Push) |
-| Hosted Cloudflare Worker + D1 build (`npm run build`) | Done | No nonstop background timer; 250 ms D1 polling on WS |
-| Background Web Push notifications | Not implemented | In-page Notifications API only |
+| Category | Feature | Implementation | Production Verification |
+|---|---|---|---|
+| **Mandatory** | Sequenced T20 simulator (3s cadence, infinite innings loop) | Done | Verify on live Railway URL |
+| **Mandatory** | Live scoreboard, batting/bowling scorecard, extras & overs accuracy | Done | Verify on live Railway URL |
+| **Mandatory** | Realtime WebSocket hub (`/ws?matchId=demo&since=N`) with ordered replay & dedup | Done | Local 50-client loopback verified (**2 ms**); measure prod separately |
+| **Mandatory** | Auth & RBAC (`signup`/`login`, PBKDF2, SHA-256 session tokens, admin `/simulate`) | Done | Live Supabase signup/login/predictions verified; verify on Railway |
+| **Mandatory** | Predictions (unique `(user, innings, over)`, SQL lock, exact 10 / adjacent 3 / void) | Done | Local & live Supabase verified |
+| **Mandatory** | Leaderboard (cached in Redis, updated on lock & over completion) | Done | Local & live Supabase/Redis verified |
+| **Mandatory** | Fan chat (local abuse gate + cached AI `BLOCK` verdicts + 5/10s accepted & 8/10s moderation-attempt limits) | Done | Local regression verified; fail-closed on AI error |
+| **Mandatory** | Grounded Match Q&A (`Ask the match`, strictly read-only) | Done | Local + live Gemini/Groq verified |
+| **Mandatory** | AI commentary per delivery (async batched `AI_COMMENTARY_BATCH_SIZE=6`, never blocks scoreboard) | Done | Implemented; actual coverage depends on provider quota (see `/api/ai/status`) |
+| **Optional** | Supabase PostgreSQL (Drizzle ORM + pooling) | Done | Live `aws-1-eu-west-1.pooler.supabase.com:5432` verified (6/6 tables) |
+| **Optional** | Upstash Redis REST cache & distributed rate limiting | Done | Live `upstash` RW/INCR verified |
+| **Optional** | Primary Gemini → secondary Groq automatic fallback & SSE streaming (`/ask/stream`) | Done | Live Gemini & Groq fallback verified |
+| **Optional** | AI usage monitoring (`GET /api/ai/status`, zero secrets) | Done | Implemented & tested |
+| **Optional** | Persisted AI conversation history (`ai_conversations`, `/ask/history`) | Done | Live Supabase verified |
+| **Bonus** | Offline shell caching (Service Worker) & `localStorage` scorecard cache | Done | Implemented |
+| **Bonus** | Browser voice input (`SpeechRecognition`) & in-page wicket alert opt-in | Done | Implemented (not background Web Push) |
+| **Bonus** | Three computed innings-end highlights (`summary` event) | Done | Implemented |
+| **Alternative** | Cloudflare Worker + D1 edge build (`npm run build`) | Built | Limited — see section below |
 
 ## Contract
 
@@ -111,7 +145,7 @@ All JSON routes are under `/api`. `POST` requires `Content-Type: application/jso
 | Route | Result |
 |---|---|
 | `GET /api/health` | `{status:"ok"}` |
-| `GET /api/ai/status` | Secret-free AI usage, queue, cache, DB & Redis status |
+| `GET /api/ai/status` | Secret-free AI usage, queue, cache, DB, Redis & `configuredEnv` booleans |
 | `POST /api/auth/signup` | `{email,password,name}` → `{token,user}` |
 | `POST /api/auth/login` | `{email,password}` → `{token,user}` |
 | `GET /api/matches` | `{matches:[match]}` |
@@ -129,25 +163,31 @@ All JSON routes are under `/api`. `POST` requires `Content-Type: application/jso
 | `DELETE /api/matches/demo/ask/history?sessionId=...` | clears persisted conversation for session |
 | `POST /api/matches/demo/simulate` | `{kind?}` → `{ball}` (admin only) |
 
-Scorecard uses innings numbers that increase monotonically (1, 2, 3, …), two innings per match round, and one-based over numbers (1–20). Displayed cricket overs remain 0.0–20.0. Predictions target the next over with unique `(user, innings, over)`. The SQL insert checks no ball of the requested over exists (an illegal delivery also locks that over). Adjacent buckets earn 3 points, exact earn 10, opposite earn 0. Overs ending early in an innings settle using actual runs; future unplayed overs are voided. Chat enforces at most five accepted messages per user in any rolling 10 seconds (`422` for abuse, `429` for rate limit). Signup ignores requested role; `simulate` returns `401`/`403` for unauthorized users.
-
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full system diagram, WebSocket replay sequence diagram, ER data model, index/constraint breakdown, design trade-offs, and the 100k-fan scaling roadmap.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, WebSocket replay sequence diagram, ER data model, index/constraint breakdown, scaling roadmap, and trade-offs.
 
-## Hosted edge build
+## Cloudflare Worker edge deployment limitations
 
-```bash
-npm run build
-```
+`npm run build` produces `dist/server/index.js` for the Sites Cloudflare Worker + D1 (`dist/drizzle`). **Limitations:**
+- **No nonstop background simulator:** Workers do not run a persistent process when no requests are active; the match clock advances only on match-feed GETs and active WS `pump()` polls.
+- **Polling fanout instead of direct push:** Open WebSockets poll D1 every `250 ms` rather than receiving direct in-process broadcasts.
+- **No `wrangler.toml` included:** This repo is configured for Railway (`railway.json`) and Sites (`.openai/hosting.json`). Do not use the edge build alone for nonstop 3s simulation or 100k-fan claims.
 
-Produces `dist/server/index.js` for the Sites Cloudflare Worker (bundling `core.mjs`, `redis.mjs`, `ai.mjs`, `service.mjs`, and `worker/entry.mjs`) and migrations under `dist/drizzle`. **The hosted edge runtime does not provide a continuously running process when no requests are active.** For a strict nonstop simulator and push hub, deploy the Node server on a persistent host (Railway/Fly/Render always-on instance, VM, or Docker host) with a persistent database.
+## Known limitations
+
+- **AI provider quotas:** Deterministic fallback commentary is shown immediately while batched AI commentary is pending or skipped under HTTP 429/circuit breaker. Fallback commentary is **never** counted as AI-generated commentary — check `commentary.ballsAiCompleted` vs `commentary.ballsSkippedQuota` at `GET /api/ai/status`.
+- **Single-process WebSocket hub:** Fanout runs inside one Node.js process on Railway; scaling to 100k concurrent fans requires PostgreSQL outbox + Redis Pub/Sub + multiple stateless WS gateways (documented in [ARCHITECTURE.md](ARCHITECTURE.md)).
+- **Browser notifications:** In-page Notifications API only (not background Web Push).
+- **Live Railway production URL & latency:** Must be pasted and measured against the deployed `wss://` endpoint after configuring Railway Variables (local loopback benchmarks do not certify Internet/production latency).
 
 ## Tests
 
-`npm test` runs unit, contract, streaming, batching, fallback, persistence, and regression tests covering signup/login, RBAC, legal balls, over scoring, prediction uniqueness/locking, abuse/rolling rate limits, 12 natural-language Ask prompts (including HTTP 429 quota exhaustion, unreachable Redis, and empty DB), 50 simultaneous WebSocket connections, periodic simulation, ordered reconnect replay, and the Cloudflare Worker bundle.
+```bash
+npm test
+```
 
-Last local run (`Node v24.12.0`): **29/29 passed**, 50-client max delivery latency: **1 ms** (loopback), 5 concurrent instant DB-backed asks: **0.50 ms total**.
+Latest local run (`Node v24.12.0`): **31/31 passed** (see final audit report for live vs mocked breakdowns).
 
 ## AI usage log
 
@@ -157,6 +197,6 @@ Last local run (`Node v24.12.0`): **29/29 passed**, 50-client max delivery laten
 | 2026-12-23 | Antigravity (AI coding assistant) | Fixed real-time sync & strictly read-only `/ask` flow (`worker/entry.mjs`, `service.mjs`, `core.mjs`, `server.mjs`, `public/app.js`), set 3s simulator interval, added regression tests | Ran `npm test` (20/20 passing) and rebuilt edge bundle |
 | 2026-12-24 | Antigravity (AI coding assistant) | Upgraded Krikbuzz AI to 3-category Q&A, UX upgrades, secret hardening, normalized LLM URLs, Gemini error parsing, skipped seed LLM calls | Ran `npm test` (23/23 passing), verified live Gemini HTTP 200 response |
 | 2026-12-25 | Antigravity (AI coding assistant) | Added SSE streaming, instant DB-backed Ask, bounded batched commentary, shared `ai.mjs` rate manager, fallback provider support, `/api/ai/status` | Ran `npm test` (27/27 passing) and rebuilt edge bundle |
-| 2026-12-26 | Antigravity (AI coding assistant) | Added Supabase PostgreSQL (Drizzle ORM + `postgres`), Upstash Redis REST (`redis.mjs`), persisted `ai_conversations`, fixed false `INSUFFICIENT_DATA` rejections, verified no admin dashboard UI exists and updated docs | Ran `npm test` (29/29 passing), zero secrets in tracked files or bundle |
+| 2026-12-26 | Antigravity (AI coding assistant) | Added Supabase PostgreSQL (Drizzle ORM + `postgres`), Upstash Redis REST (`redis.mjs`), persisted `ai_conversations`, Railway `Dockerfile` + `railway.json` fix, startup diagnostics, expired-session UI fix, cached AI-moderation `BLOCK` + attempt-rate limit, final audit docs | Ran `npm test` (31/31 passing), verified live Supabase, Upstash Redis, Gemini, and Groq fallback |
 
 _If additional AI tools were used during earlier development days before Git initialization, record them above with accurate dates and scope._

@@ -670,6 +670,44 @@ test('all 12 chatbot prompts work with quota exhaustion, Redis down, and empty m
  }
 });
 
+test('repeated AI-rejected chat spam is blocked from cache and capped without burning AI quota',async()=>{
+ let modCalls=0;
+ const modServer=http.createServer((req,res)=>{
+  let body='';
+  req.on('data',c=>body+=c);
+  req.on('end',()=>{
+   modCalls++;
+   res.writeHead(200,{'Content-Type':'application/json'});
+   res.end(JSON.stringify({choices:[{message:{content:'BLOCK'}}]}));
+  });
+ });
+ await new Promise(r=>modServer.listen(0,'127.0.0.1',r));
+ const db=makeDb();
+ const svc=createService(db,{LLM_API_KEY:'mock-key',LLM_BASE_URL:'http://127.0.0.1:'+modServer.address().port,LLM_MODEL:'mock'});
+ try{
+  await svc.initialize();
+  const signup=await (await svc.api(new Request('http://localhost/api/auth/signup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:'spam@test.local',password:'password123',name:'Spam Tester'})}))).json();
+  // Repeat identical subtle abusive phrase 5 times — only the first call should hit the AI provider!
+  for(let i=0;i<5;i++){
+   const res=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'subtle harassment phrase'})}));
+   assert.equal(res.status,422);
+   await sleep(10);
+  }
+  assert.equal(modCalls,1,'Cached BLOCK verdict must stop repeated AI moderation calls');
+  // Unique variations beyond 8 moderation attempts in 10s get HTTP 429 before calling AI
+  let saw429=false;
+  for(let i=0;i<10;i++){
+   const res=await svc.api(new Request('http://localhost/api/matches/demo/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+signup.token},body:JSON.stringify({text:'unique toxic message '+i})}));
+   if(res.status===429){saw429=true;break}
+  }
+  assert.equal(saw429,true,'Moderation-attempt spam limit must return 429');
+  assert.ok(modCalls<=8,`Expected <=8 AI calls, got ${modCalls}`);
+  assert.equal((await svc.chats(0)).length,0);
+ }finally{
+  db.sqlite.close();modServer.close();
+ }
+});
+
 test('no-credentials response hides .env instructions, ignores placeholders, and exposes boolean configuredEnv',async()=>{
  const db=makeDb();
  const svc=createService(db,{LLM_API_KEY:'your_gemini_api_key',FALLBACK_LLM_API_KEY:'   ',UPSTASH_REDIS_REST_URL:'your_redis_url',UPSTASH_REDIS_REST_TOKEN:'your_redis_token'});
