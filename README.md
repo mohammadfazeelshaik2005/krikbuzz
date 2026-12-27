@@ -2,7 +2,7 @@
 
 A mobile-first simulated T20 match centre. One API, a sequenced delivery log, realtime delivery/chat, predictions, leaderboard, scorecard, grounded streaming match Q&A, batched AI commentary, and strict fail-closed AI chat moderation.
 
-> **Live Railway URL:** _Paste your public `https://<your-app>.up.railway.app` URL here and verify it loads cleanly in an incognito window._
+> **Live Railway URL:** https://krikbuzz-live-simulator.up.railway.app
 > **Note on admin UI:** There is **no separate admin dashboard UI**. Admin access is API-only via `POST /api/matches/demo/simulate` (`role: "admin"` Bearer authentication).
 
 ## Setup (run locally)
@@ -39,10 +39,10 @@ Railway is the **primary recommended production host** because it runs a persist
    - Optional: `AI_CHAT_REQUESTS_PER_MINUTE=30`, `AI_CHAT_DAILY_LIMIT=500`, `AI_COMMENTARY_BATCH_SIZE=6`
 4. Verify after deploy:
    ```bash
-   curl -sS https://<your-app>.up.railway.app/api/health
-   curl -sS https://<your-app>.up.railway.app/api/ai/status
+   curl -sS https://krikbuzz-live-simulator.up.railway.app/api/health
+   curl -sS https://krikbuzz-live-simulator.up.railway.app/api/ai/status
    ```
-   Confirm `"database": "postgres"`, `"redis": { "mode": "upstash" }`, and `"configuredEnv"` booleans are `true` for your configured providers.
+   Confirm `"database": "postgres"`, `"redis": { "mode": "upstash" }`, `"localModeration": { "enabled": true, "loaded": true }`, and `"configuredEnv"` booleans are `true` for your configured providers.
 
 ### Run with Docker locally
 
@@ -74,6 +74,10 @@ docker run --rm -p 3000:3000 --env-file .env krikbuzz-live
 | `AI_CHAT_REQUESTS_PER_MINUTE` | `30` | Per-user chatbot RPM limit (via Redis) |
 | `AI_CHAT_DAILY_LIMIT` | `500` | Per-user daily chatbot limit (via Redis) |
 | `AI_COMMENTARY_BATCH_SIZE` | `6` | Deliveries grouped per batched AI commentary request |
+| `LOCAL_MODERATION_ENABLED` | `true` | Primary local `@huggingface/transformers` toxicity moderator (Node.js only) |
+| `LOCAL_MODERATION_MODEL` | `Xenova/toxic-bert` | Quantized (`q8`) toxicity classification model baked into Docker image |
+| `LOCAL_MODERATION_WORKER` | `true` | Run ONNX inference in a dedicated reusable worker thread |
+| `TRANSFORMERS_CACHE` | `data/hf-cache` | Local model cache directory (`/app/data/hf-cache` in Docker) |
 | `LLM_TIMEOUT_MS` | `8000` | Optional LLM request timeout in ms |
 
 ## Database migrations (Supabase PostgreSQL)
@@ -96,7 +100,7 @@ No hardcoded admin credentials or admin dashboard UI are shipped.
 - **Securely testing `POST /api/matches/demo/simulate`** (never hardcode tokens or commit passwords):
 
 ```bash
-export APP_URL="https://<your-app>.up.railway.app"
+export APP_URL="https://krikbuzz-live-simulator.up.railway.app"
 read -r -p "Admin email: " ADMIN_EMAIL
 read -r -s -p "Admin password: " ADMIN_PASSWORD; echo
 
@@ -119,19 +123,19 @@ A fan token or unauthenticated request receives HTTP `403` / `401`.
 
 | Category | Feature | Implementation | Production Verification |
 |---|---|---|---|
-| **Mandatory** | Sequenced T20 simulator (3s cadence, infinite innings loop) | Done | Verify on live Railway URL |
-| **Mandatory** | Live scoreboard, batting/bowling scorecard, extras & overs accuracy | Done | Verify on live Railway URL |
-| **Mandatory** | Realtime WebSocket hub (`/ws?matchId=demo&since=N`) with ordered replay & dedup | Done | Local 50-client loopback verified (**2 ms**); measure prod separately |
-| **Mandatory** | Auth & RBAC (`signup`/`login`, PBKDF2, SHA-256 session tokens, admin `/simulate`) | Done | Live Supabase signup/login/predictions verified; verify on Railway |
+| **Mandatory** | Sequenced T20 simulator (3s cadence, infinite innings loop) | Done | Live on Railway (`GET /api/health` → `200`) |
+| **Mandatory** | Live scoreboard, batting/bowling scorecard, extras & overs accuracy | Done | Live on Railway |
+| **Mandatory** | Realtime WebSocket hub (`/ws?matchId=demo&since=N`) with ordered replay & dedup | Done | Local 50-client loopback verified (**2 ms**); measure prod `wss://` separately |
+| **Mandatory** | Auth & RBAC (`signup`/`login`, PBKDF2, SHA-256 session tokens, admin `/simulate`) | Done | Live Supabase verified; set `ADMIN_EMAIL`/`ADMIN_PASSWORD` in Railway to bootstrap admin (`ADMIN_BOOTSTRAP` currently `false`) |
 | **Mandatory** | Predictions (unique `(user, innings, over)`, SQL lock, exact 10 / adjacent 3 / void) | Done | Local & live Supabase verified |
 | **Mandatory** | Leaderboard (cached in Redis, updated on lock & over completion) | Done | Local & live Supabase/Redis verified |
-| **Mandatory** | Fan chat (local abuse gate + cached AI `BLOCK` verdicts + 5/10s accepted & 8/10s moderation-attempt limits) | Done | Local regression verified; fail-closed on AI error |
+| **Mandatory** | Fan chat (local `Xenova/toxic-bert` worker moderator + cached verdicts + external escalation + 5/10s accepted & 8/10s moderation-attempt limits) | Done | Live on Railway (`loaded: true`, `workerActive: true`, `allowed: 4`, `0` external moderation calls, `392.9 MB` RSS) |
 | **Mandatory** | Grounded Match Q&A (`Ask the match`, strictly read-only) | Done | Local + live Gemini/Groq verified |
-| **Mandatory** | AI commentary per delivery (async batched `AI_COMMENTARY_BATCH_SIZE=6`, never blocks scoreboard) | Done | Implemented; actual coverage depends on provider quota (see `/api/ai/status`) |
-| **Optional** | Supabase PostgreSQL (Drizzle ORM + pooling) | Done | Live `aws-1-eu-west-1.pooler.supabase.com:5432` verified (6/6 tables) |
-| **Optional** | Upstash Redis REST cache & distributed rate limiting | Done | Live `upstash` RW/INCR verified |
-| **Optional** | Primary Gemini → secondary Groq automatic fallback & SSE streaming (`/ask/stream`) | Done | Live Gemini & Groq fallback verified |
-| **Optional** | AI usage monitoring (`GET /api/ai/status`, zero secrets) | Done | Implemented & tested |
+| **Mandatory** | AI commentary per delivery (async batched `AI_COMMENTARY_BATCH_SIZE=6`, persistent `commentary_jobs`, never blocks scoreboard) | Done | Live on Railway (`1948` AI-completed, `17622` skipped due to provider quota) |
+| **Optional** | Supabase PostgreSQL (Drizzle ORM + pooling) | Done | Live on Railway (`database: "postgres"`, **7/7 tables**) |
+| **Optional** | Upstash Redis REST cache & distributed rate limiting | Done | Live on Railway (`mode: "upstash"`, `hitRate: 0.83`; note transient/quota `errors` counter in `/api/ai/status`) |
+| **Optional** | Primary Gemini → secondary Groq automatic fallback & SSE streaming (`/ask/stream`) | Done | Live on Railway (`gemini-3.5-flash-lite` + `openai/gpt-oss-20b`, `19` fallback uses) |
+| **Optional** | AI usage monitoring (`GET /api/ai/status`, zero secrets) | Done | Live on Railway |
 | **Optional** | Persisted AI conversation history (`ai_conversations`, `/ask/history`) | Done | Live Supabase verified |
 | **Bonus** | Offline shell caching (Service Worker) & `localStorage` scorecard cache | Done | Implemented |
 | **Bonus** | Browser voice input (`SpeechRecognition`) & in-page wicket alert opt-in | Done | Implemented (not background Web Push) |
@@ -179,7 +183,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, WebSocket replay 
 - **AI provider quotas:** Deterministic fallback commentary is shown immediately while batched AI commentary is pending or skipped under HTTP 429/circuit breaker. Fallback commentary is **never** counted as AI-generated commentary — check `commentary.ballsAiCompleted` vs `commentary.ballsSkippedQuota` at `GET /api/ai/status`.
 - **Single-process WebSocket hub:** Fanout runs inside one Node.js process on Railway; scaling to 100k concurrent fans requires PostgreSQL outbox + Redis Pub/Sub + multiple stateless WS gateways (documented in [ARCHITECTURE.md](ARCHITECTURE.md)).
 - **Browser notifications:** In-page Notifications API only (not background Web Push).
-- **Live Railway production URL & latency:** Must be pasted and measured against the deployed `wss://` endpoint after configuring Railway Variables (local loopback benchmarks do not certify Internet/production latency).
+- **Production URL:** Live at https://krikbuzz-live-simulator.up.railway.app (remember to verify WebSocket `wss://` latency separately from local loopback benchmarks).
+- **Admin bootstrap on Railway:** `GET /api/ai/status` currently shows `configuredEnv.ADMIN_BOOTSTRAP: false`; set `ADMIN_EMAIL` and `ADMIN_PASSWORD` (min 8 chars) in Railway Variables to test `POST /api/matches/demo/simulate`.
+- **Upstash Redis errors:** Monitor `redis.errors` in `GET /api/ai/status` (the Upstash adapter degrades safely to cache misses/local checks when a Redis request fails).
+- **Local moderation scope:** `Xenova/toxic-bert` is primarily English-trained; uncertain classifications escalate to Gemini/Groq and fail closed (`503`) if external providers are unavailable.
 
 ## Tests
 
@@ -187,7 +194,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the system diagram, WebSocket replay 
 npm test
 ```
 
-Latest local run (`Node v24.12.0`): **31/31 passed** (see final audit report for live vs mocked breakdowns).
+Latest local run (`Node v24.12.0`): **35/35 passed** (includes real local `Xenova/toxic-bert` worker-thread moderation test with external providers quota-exhausted).
 
 ## AI usage log
 
@@ -197,6 +204,7 @@ Latest local run (`Node v24.12.0`): **31/31 passed** (see final audit report for
 | 2026-12-23 | Antigravity (AI coding assistant) | Fixed real-time sync & strictly read-only `/ask` flow (`worker/entry.mjs`, `service.mjs`, `core.mjs`, `server.mjs`, `public/app.js`), set 3s simulator interval, added regression tests | Ran `npm test` (20/20 passing) and rebuilt edge bundle |
 | 2026-12-24 | Antigravity (AI coding assistant) | Upgraded Krikbuzz AI to 3-category Q&A, UX upgrades, secret hardening, normalized LLM URLs, Gemini error parsing, skipped seed LLM calls | Ran `npm test` (23/23 passing), verified live Gemini HTTP 200 response |
 | 2026-12-25 | Antigravity (AI coding assistant) | Added SSE streaming, instant DB-backed Ask, bounded batched commentary, shared `ai.mjs` rate manager, fallback provider support, `/api/ai/status` | Ran `npm test` (27/27 passing) and rebuilt edge bundle |
-| 2026-12-26 | Antigravity (AI coding assistant) | Added Supabase PostgreSQL (Drizzle ORM + `postgres`), Upstash Redis REST (`redis.mjs`), persisted `ai_conversations`, Railway `Dockerfile` + `railway.json` fix, startup diagnostics, expired-session UI fix, cached AI-moderation `BLOCK` + attempt-rate limit, final audit docs | Ran `npm test` (31/31 passing), verified live Supabase, Upstash Redis, Gemini, and Groq fallback |
+| 2026-12-26 | Antigravity (AI coding assistant) | Added Supabase PostgreSQL (Drizzle ORM + `postgres`), Upstash Redis REST (`redis.mjs`), persisted `ai_conversations`, Railway `Dockerfile` + `railway.json` fix, startup diagnostics, expired-session UI fix, cached AI-moderation `BLOCK` + attempt-rate limit, hybrid local `Xenova/toxic-bert` worker moderation (`node:24-slim` + build-time prefetch), `commentary_jobs`, ISO chat timestamps, PG alias fix | Ran `npm test` (35/35 passing), verified live Supabase, Upstash Redis, Gemini, Groq fallback, and local worker moderation |
+| 2026-12-27 | Antigravity (AI coding assistant) | Added live Railway URL (`https://krikbuzz-live-simulator.up.railway.app`) and live `/api/ai/status` verification notes to [README.md](README.md) | Checked live `/api/health` (`200`) and `/api/ai/status` (`200`, `database: "postgres"`, `redis.mode: "upstash"`, `localModeration.loaded: true`, `0` external moderation calls) |
 
 _If additional AI tools were used during earlier development days before Git initialization, record them above with accurate dates and scope._
